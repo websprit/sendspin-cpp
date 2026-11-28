@@ -72,6 +72,15 @@ struct BurstObservation {
     std::string channel_role{};
     bool ducking{false};
     bool ducking_mixed{false};
+    uint8_t volume{100};
+    bool muted{false};
+    bool gain_mixed{false};
+};
+
+struct SpeakerEvent {
+    int64_t mono_us{0};
+    std::string kind{};
+    std::string detail{};
 };
 
 struct SpeakerOptions {
@@ -80,6 +89,7 @@ struct SpeakerOptions {
     std::string name{"Sendspin Speaker"};
     uint16_t listen_port{0};
     ChannelRole initial_channel_role{ChannelRole::STEREO};
+    uint8_t initial_volume{100};
     std::string preferred_codec{"opus"};
     std::string sink_mode{"virtual"};
     std::string alsa_device{"default"};
@@ -111,6 +121,7 @@ void print_usage(const char* prog) {
             "  --name NAME                  Friendly speaker name\n"
             "  --listen-port PORT           Local WS listen port (default: 18928)\n"
             "  --channel-role ROLE          Initial channel role: stereo|left|right|mono\n"
+            "  --initial-volume N           Initial speaker volume 0..100 (default: 100)\n"
             "  --codec CODEC                Preferred codec: opus|pcm|flac (default: opus)\n"
             "  --sink MODE                  Audio output: virtual|portaudio|alsa (default: virtual)\n"
             "  --alsa-device DEV            ALSA PCM device for --sink alsa (default: default)\n"
@@ -206,13 +217,15 @@ public:
         {
             std::lock_guard<std::mutex> lock(this->mu_);
             this->ring_.assign(this->ring_capacity_bytes_, 0);
-            this->meta_ring_.assign(this->ring_capacity_frames_, 0);
+            this->meta_ring_.assign(this->ring_capacity_frames_, FrameMeta{});
             this->read_pos_ = 0;
             this->write_pos_ = 0;
             this->used_bytes_ = 0;
             this->started_playout_ = false;
             this->last_write_ducking_ = this->player_.is_ducking();
-            this->duck_transition_frames_ = 0;
+            this->last_write_volume_ = this->player_.get_volume();
+            this->last_write_muted_ = this->player_.get_muted();
+            this->gain_transition_frames_ = 0;
         }
 
         this->reset_signal_analyzer();
@@ -253,27 +266,35 @@ public:
         }
 
         const bool cur_ducking = this->player_.is_ducking();
+        const uint8_t cur_volume = this->player_.get_volume();
+        const bool cur_muted = this->player_.get_muted();
         const size_t write_frame_pos = this->write_pos_ / this->bytes_per_frame_;
         const size_t write_frames = to_write / this->bytes_per_frame_;
-        if (cur_ducking != this->last_write_ducking_) {
+        if (cur_ducking != this->last_write_ducking_ || cur_volume != this->last_write_volume_ ||
+            cur_muted != this->last_write_muted_) {
             this->last_write_ducking_ = cur_ducking;
+            this->last_write_volume_ = cur_volume;
+            this->last_write_muted_ = cur_muted;
             // Cover the 10 ms gain ramp plus write-chunk granularity (~30 ms margin).
-            this->duck_transition_frames_ = (this->sample_rate_ * 30U) / 1000U;
+            this->gain_transition_frames_ = (this->sample_rate_ * 30U) / 1000U;
         }
-        const bool in_transition = this->duck_transition_frames_ > 0;
-        if (this->duck_transition_frames_ > write_frames) {
-            this->duck_transition_frames_ -= write_frames;
+        const bool in_transition = this->gain_transition_frames_ > 0;
+        if (this->gain_transition_frames_ > write_frames) {
+            this->gain_transition_frames_ -= write_frames;
         } else {
-            this->duck_transition_frames_ = 0;
+            this->gain_transition_frames_ = 0;
         }
-        const uint8_t meta_byte = static_cast<uint8_t>(
-            (cur_ducking ? 1U : 0U) |
-            ((static_cast<uint8_t>(this->player_.get_channel_role()) & 0x03U) << 1U) |
-            (in_transition ? 0x08U : 0U));
+        const FrameMeta meta_val{
+            static_cast<uint8_t>(
+                (cur_ducking ? 0x01U : 0x00U) |
+                ((static_cast<uint8_t>(this->player_.get_channel_role()) & 0x03U) << 1U) |
+                (in_transition ? 0x08U : 0x00U) | (cur_muted ? 0x10U : 0x00U)),
+            cur_volume,
+        };
         const size_t first_meta = std::min(write_frames, this->ring_capacity_frames_ - write_frame_pos);
-        std::memset(this->meta_ring_.data() + write_frame_pos, meta_byte, first_meta);
+        std::fill_n(this->meta_ring_.data() + write_frame_pos, first_meta, meta_val);
         if (write_frames > first_meta) {
-            std::memset(this->meta_ring_.data(), meta_byte, write_frames - first_meta);
+            std::fill_n(this->meta_ring_.data(), write_frames - first_meta, meta_val);
         }
 
         const size_t first_part = std::min(to_write, this->ring_capacity_bytes_ - this->write_pos_);
@@ -304,6 +325,11 @@ public:
     }
 
 private:
+    struct FrameMeta {
+        uint8_t flags{0};
+        uint8_t volume{100};
+    };
+
     void reset_signal_analyzer() {
         std::lock_guard<std::mutex> lock(this->stats_mu_);
         this->quiet_frames_ = 0;
@@ -322,12 +348,14 @@ private:
         this->prev_r_ = 0;
         this->burst_role_snapshot_.clear();
         this->burst_ducking_snapshot_ = false;
-        this->burst_ducking_mixed_ = false;
+        this->burst_volume_snapshot_ = 100;
+        this->burst_muted_snapshot_ = false;
+        this->burst_gain_mixed_ = false;
         this->burst_quad_energy_.fill(0.0);
         this->burst_quad_frames_.fill(0);
     }
 
-    void analyze_played_block(const uint8_t* pcm, const uint8_t* meta, uint32_t frames,
+    void analyze_played_block(const uint8_t* pcm, const FrameMeta* meta, uint32_t frames,
                               int64_t finish_us) {
         if (this->channels_ != 2 || frames == 0) {
             return;
@@ -351,9 +379,11 @@ private:
             const int32_t r =
                 unpack_le_sample_to_i16(base + this->bytes_per_sample_, this->bytes_per_sample_);
             const int32_t peak = std::max(std::abs(l), std::abs(r));
-            const bool frame_ducking = (meta[i] & 0x01U) != 0U;
-            const auto frame_role = static_cast<ChannelRole>((meta[i] >> 1U) & 0x03U);
-            const bool frame_duck_transition = (meta[i] & 0x08U) != 0U;
+            const bool frame_ducking = (meta[i].flags & 0x01U) != 0U;
+            const auto frame_role = static_cast<ChannelRole>((meta[i].flags >> 1U) & 0x03U);
+            const bool frame_gain_transition = (meta[i].flags & 0x08U) != 0U;
+            const bool frame_muted = (meta[i].flags & 0x10U) != 0U;
+            const uint8_t frame_volume = meta[i].volume;
 
             if (!this->in_burst_) {
                 if (peak < QUIET_THRESHOLD) {
@@ -374,7 +404,9 @@ private:
                     this->burst_max_lr_diff_ = 0;
                     this->burst_role_snapshot_ = channel_role_to_cstr(frame_role);
                     this->burst_ducking_snapshot_ = frame_ducking;
-                    this->burst_ducking_mixed_ = false;
+                    this->burst_volume_snapshot_ = frame_volume;
+                    this->burst_muted_snapshot_ = frame_muted;
+                    this->burst_gain_mixed_ = false;
                     this->burst_quad_energy_.fill(0.0);
                     this->burst_quad_frames_.fill(0);
                 } else if (peak >= TRIGGER_THRESHOLD) {
@@ -389,8 +421,10 @@ private:
                 this->burst_energy_sum_ += energy;
                 this->burst_weighted_frame_sum_ += static_cast<double>(this->burst_frames_) * energy;
 
-                if (frame_ducking != this->burst_ducking_snapshot_ || frame_duck_transition) {
-                    this->burst_ducking_mixed_ = true;
+                if (frame_ducking != this->burst_ducking_snapshot_ ||
+                    frame_volume != this->burst_volume_snapshot_ ||
+                    frame_muted != this->burst_muted_snapshot_ || frame_gain_transition) {
+                    this->burst_gain_mixed_ = true;
                 }
                 if (this->burst_frames_ >= quad_start) {
                     const uint32_t q = (this->burst_frames_ - quad_start) / quad_step;
@@ -427,7 +461,7 @@ private:
                         }
                     }
                     if (max_q_rms > 0.0 && (min_q_rms <= 0.0 || (max_q_rms / min_q_rms) > 1.25)) {
-                        this->burst_ducking_mixed_ = true;
+                        this->burst_gain_mixed_ = true;
                     }
                     const double eval_sec =
                         static_cast<double>(this->burst_eval_frames_) /
@@ -437,7 +471,7 @@ private:
                             ? (this->burst_weighted_frame_sum_ / this->burst_energy_sum_)
                             : 0.0;
                     // Energy centroid of the symmetric 250 ms burst is invariant to frequency
-                    // (440 Hz vs 880 Hz) and constant amplitude scaling (ducking).
+                    // (440 Hz vs 880 Hz) and constant amplitude scaling (volume/ducking).
                     BurstObservation obs{};
                     obs.onset_us =
                         this->burst_start_us_ +
@@ -454,8 +488,11 @@ private:
                                     : 0.0;
                     obs.max_lr_diff = this->burst_max_lr_diff_;
                     obs.channel_role = this->burst_role_snapshot_;
-                    obs.ducking = this->burst_ducking_snapshot_ && !this->burst_ducking_mixed_;
-                    obs.ducking_mixed = this->burst_ducking_mixed_;
+                    obs.ducking = this->burst_ducking_snapshot_ && !this->burst_gain_mixed_;
+                    obs.ducking_mixed = this->burst_gain_mixed_;
+                    obs.volume = this->burst_volume_snapshot_;
+                    obs.muted = this->burst_muted_snapshot_;
+                    obs.gain_mixed = this->burst_gain_mixed_;
                     if (obs.rms_l >= 500.0 || obs.rms_r >= 500.0) {
                         std::lock_guard<std::mutex> lock(this->stats_mu_);
                         this->bursts_.push_back(std::move(obs));
@@ -472,7 +509,7 @@ private:
     void playout_loop() {
         const size_t period_bytes = static_cast<size_t>(this->period_frames_) * this->bytes_per_frame_;
         std::vector<uint8_t> period_buf(period_bytes, 0);
-        std::vector<uint8_t> period_meta(this->period_frames_, 0);
+        std::vector<FrameMeta> period_meta(this->period_frames_, FrameMeta{});
 
         // Wait until at least 2 periods (32 ms) are prefilled before starting DMA consumption,
         // matching ALSA start_threshold behavior on RK3308.
@@ -526,11 +563,11 @@ private:
                     const size_t read_frame_pos = this->read_pos_ / this->bytes_per_frame_;
                     const size_t first_meta =
                         std::min(popped_frames, this->ring_capacity_frames_ - read_frame_pos);
-                    std::memcpy(period_meta.data(), this->meta_ring_.data() + read_frame_pos,
-                                first_meta);
+                    std::copy_n(this->meta_ring_.data() + read_frame_pos, first_meta,
+                                period_meta.data());
                     if (popped_frames > first_meta) {
-                        std::memcpy(period_meta.data() + first_meta, this->meta_ring_.data(),
-                                    popped_frames - first_meta);
+                        std::copy_n(this->meta_ring_.data(), popped_frames - first_meta,
+                                    period_meta.data() + first_meta);
                     }
 
                     const size_t first_part =
@@ -592,13 +629,15 @@ private:
     std::mutex mu_;
     std::condition_variable cv_;
     std::vector<uint8_t> ring_;
-    std::vector<uint8_t> meta_ring_;
+    std::vector<FrameMeta> meta_ring_;
     size_t read_pos_{0};
     size_t write_pos_{0};
     size_t used_bytes_{0};
     bool started_playout_{false};
     bool last_write_ducking_{false};
-    size_t duck_transition_frames_{0};
+    uint8_t last_write_volume_{100};
+    bool last_write_muted_{false};
+    size_t gain_transition_frames_{0};
     std::atomic<bool> stop_flag_{false};
     std::thread thread_;
 
@@ -624,7 +663,9 @@ private:
     int32_t prev_r_{0};
     std::string burst_role_snapshot_{};
     bool burst_ducking_snapshot_{false};
-    bool burst_ducking_mixed_{false};
+    uint8_t burst_volume_snapshot_{100};
+    bool burst_muted_snapshot_{false};
+    bool burst_gain_mixed_{false};
     std::array<double, 4> burst_quad_energy_{};
     std::array<uint32_t, 4> burst_quad_frames_{};
 };
@@ -897,6 +938,7 @@ int main(int argc, char* argv[]) {
         {"periods", required_argument, nullptr, 20},
         {"rt-priority", required_argument, nullptr, 21},
         {"reconnect", no_argument, nullptr, 22},
+        {"initial-volume", required_argument, nullptr, 23},
         {"help", no_argument, nullptr, 'h'},
         {nullptr, 0, nullptr, 0},
     };
@@ -993,6 +1035,11 @@ int main(int argc, char* argv[]) {
             case 22:
                 opts.auto_reconnect = true;
                 break;
+            case 23: {
+                const unsigned long vol = std::strtoul(optarg, nullptr, 10);
+                opts.initial_volume = static_cast<uint8_t>(std::min<unsigned long>(vol, 100UL));
+                break;
+            }
             case 'h':
             default:
                 print_usage(argv[0]);
@@ -1060,6 +1107,8 @@ int main(int argc, char* argv[]) {
 
     auto& player = client->add_player(std::move(player_cfg));
     player.set_static_delay_adjustable(true);
+    player.update_volume(opts.initial_volume);
+    player.update_muted(false);
 
     VirtualPacedSink virtual_sink(player, opts.clock_drift_ppm, opts.period_frames,
                                   opts.period_count);
@@ -1096,7 +1145,16 @@ int main(int argc, char* argv[]) {
 
     std::atomic<uint64_t> role_changes{0};
     std::atomic<uint64_t> stream_starts{0};
+    std::atomic<uint64_t> stream_ends{0};
+    std::atomic<uint64_t> volume_changes{0};
+    std::atomic<uint64_t> mute_changes{0};
     std::atomic<float> last_sync_error_us{0.0f};
+    std::mutex events_mu;
+    std::vector<SpeakerEvent> events;
+    auto record_event = [&](const char* kind, std::string detail) {
+        std::lock_guard<std::mutex> lock(events_mu);
+        events.push_back(SpeakerEvent{sendspin::monotonic_time_us(), kind, std::move(detail)});
+    };
 
     struct RunnerPlayerListener : PlayerRoleListener {
         PlayerRole& player;
@@ -1112,6 +1170,11 @@ int main(int argc, char* argv[]) {
 #endif
         std::atomic<uint64_t>& role_changes;
         std::atomic<uint64_t>& stream_starts;
+        std::atomic<uint64_t>& stream_ends;
+        std::atomic<uint64_t>& volume_changes;
+        std::atomic<uint64_t>& mute_changes;
+        std::mutex& events_mu;
+        std::vector<SpeakerEvent>& events;
 
         RunnerPlayerListener(PlayerRole& p, VirtualPacedSink& vs, bool use_pa, bool use_al,
 #ifdef SENDSPIN_HAS_PORTAUDIO
@@ -1120,7 +1183,10 @@ int main(int argc, char* argv[]) {
 #ifdef SENDSPIN_HAS_ALSA
                              AlsaSink& al,
 #endif
-                             std::atomic<uint64_t>& rc, std::atomic<uint64_t>& ss)
+                             std::atomic<uint64_t>& rc, std::atomic<uint64_t>& ss,
+                             std::atomic<uint64_t>& se, std::atomic<uint64_t>& vc,
+                             std::atomic<uint64_t>& mc, std::mutex& em,
+                             std::vector<SpeakerEvent>& ev)
             : player(p),
               virtual_sink(vs),
               use_portaudio(use_pa),
@@ -1133,7 +1199,17 @@ int main(int argc, char* argv[]) {
               alsa_sink(al),
 #endif
               role_changes(rc),
-              stream_starts(ss) {}
+              stream_starts(ss),
+              stream_ends(se),
+              volume_changes(vc),
+              mute_changes(mc),
+              events_mu(em),
+              events(ev) {}
+
+        void add_event(const char* kind, std::string detail) {
+            std::lock_guard<std::mutex> lock(events_mu);
+            events.push_back(SpeakerEvent{sendspin::monotonic_time_us(), kind, std::move(detail)});
+        }
 
         size_t on_audio_write(uint8_t* data, size_t length, uint32_t timeout_ms) override {
 #ifdef SENDSPIN_HAS_ALSA
@@ -1155,10 +1231,13 @@ int main(int argc, char* argv[]) {
             const uint32_t rate = params.sample_rate.value_or(48000U);
             const uint8_t ch = params.channels.value_or(2U);
             const uint8_t bits = params.bit_depth.value_or(16U);
-            fprintf(stderr, "[%s] stream/start: %u Hz %u ch %u-bit role=%s\n",
-                    params.codec.has_value() && *params.codec == SendspinCodecFormat::OPUS ? "opus"
-                                                                                           : "pcm",
-                    rate, ch, bits, channel_role_to_cstr(player.get_channel_role()));
+            const char* codec_name =
+                params.codec.has_value() && *params.codec == SendspinCodecFormat::OPUS ? "opus"
+                                                                                       : "pcm";
+            add_event("stream_start",
+                      std::string(codec_name) + ":" + std::to_string(rate) + "Hz");
+            fprintf(stderr, "[%s] stream/start: %u Hz %u ch %u-bit role=%s\n", codec_name, rate, ch,
+                    bits, channel_role_to_cstr(player.get_channel_role()));
 #ifdef SENDSPIN_HAS_ALSA
             if (use_alsa) {
                 alsa_sink.configure(rate, ch, bits);
@@ -1176,6 +1255,9 @@ int main(int argc, char* argv[]) {
         }
 
         void on_stream_end() override {
+            stream_ends.fetch_add(1, std::memory_order_relaxed);
+            add_event("stream_end", "");
+            fprintf(stderr, "[speaker] stream/end\n");
 #ifdef SENDSPIN_HAS_ALSA
             if (use_alsa) {
                 alsa_sink.stop();
@@ -1193,26 +1275,29 @@ int main(int argc, char* argv[]) {
 
         void on_channel_role_changed(ChannelRole role) override {
             role_changes.fetch_add(1, std::memory_order_relaxed);
+            add_event("channel_role", channel_role_to_cstr(role));
             fprintf(stderr, "[speaker] channel_role updated -> %s\n", channel_role_to_cstr(role));
         }
 
         void on_volume_changed(uint8_t vol) override {
+            volume_changes.fetch_add(1, std::memory_order_relaxed);
+            add_event("volume", std::to_string(vol));
+            fprintf(stderr, "[speaker] volume updated -> %u\n", static_cast<unsigned>(vol));
 #ifdef SENDSPIN_HAS_PORTAUDIO
             if (use_portaudio) {
                 pa_sink.set_volume(vol);
             }
-#else
-            (void)vol;
 #endif
         }
 
         void on_mute_changed(bool muted) override {
+            mute_changes.fetch_add(1, std::memory_order_relaxed);
+            add_event("mute", muted ? "true" : "false");
+            fprintf(stderr, "[speaker] mute updated -> %s\n", muted ? "true" : "false");
 #ifdef SENDSPIN_HAS_PORTAUDIO
             if (use_portaudio) {
                 pa_sink.set_muted(muted);
             }
-#else
-            (void)muted;
 #endif
         }
     };
@@ -1243,6 +1328,11 @@ int main(int argc, char* argv[]) {
 #endif
         role_changes,
         stream_starts,
+        stream_ends,
+        volume_changes,
+        mute_changes,
+        events_mu,
+        events,
     };
     RunnerClientListener client_listener{last_sync_error_us};
     AlwaysReadyNetwork network;
@@ -1274,6 +1364,8 @@ int main(int argc, char* argv[]) {
 
     const std::string server_ip = extract_host_from_ws_url(opts.url);
     const auto start_wall = std::chrono::steady_clock::now();
+    const int64_t start_mono_us = sendspin::monotonic_time_us();
+    record_event("started", opts.client_id);
     bool ever_connected = false;
     auto disconnected_since = start_wall;
     double reconnect_backoff_sec = 2.0;
@@ -1363,6 +1455,8 @@ int main(int argc, char* argv[]) {
     }
 
     const std::string final_role_str = channel_role_to_cstr(player.get_channel_role());
+    const uint8_t final_volume = player.get_volume();
+    const bool final_muted = player.get_muted();
 
     // Strict teardown order:
     // 1. Stop UDP thread so no more measurements enter client.
@@ -1418,10 +1512,31 @@ int main(int argc, char* argv[]) {
             out << "  \"kalman_error_us\": " << last_sync_error_us.load() << ",\n";
             out << "  \"udp_timeouts\": " << udp_timeouts.load() << ",\n";
             out << "  \"stream_starts\": " << stream_starts.load() << ",\n";
+            out << "  \"stream_ends\": " << stream_ends.load() << ",\n";
             out << "  \"role_changes\": " << role_changes.load() << ",\n";
+            out << "  \"volume_changes\": " << volume_changes.load() << ",\n";
+            out << "  \"mute_changes\": " << mute_changes.load() << ",\n";
             out << "  \"final_channel_role\": \"" << final_role_str << "\",\n";
+            out << "  \"final_volume\": " << static_cast<unsigned>(final_volume) << ",\n";
+            out << "  \"final_muted\": " << (final_muted ? "true" : "false") << ",\n";
+            out << "  \"start_monotonic_us\": " << start_mono_us << ",\n";
             out << "  \"played_frames\": " << reported_played_frames << ",\n";
             out << "  \"underruns\": " << reported_underruns << ",\n";
+            out << "  \"events\": [\n";
+            {
+                std::lock_guard<std::mutex> lock(events_mu);
+                for (size_t i = 0; i < events.size(); ++i) {
+                    const auto& ev = events[i];
+                    out << "    {\"mono_us\": " << ev.mono_us << ", \"kind\": \""
+                        << json_escape(ev.kind) << "\", \"detail\": \"" << json_escape(ev.detail)
+                        << "\"}";
+                    if (i + 1 < events.size()) {
+                        out << ",";
+                    }
+                    out << "\n";
+                }
+            }
+            out << "  ],\n";
             out << "  \"bursts\": [\n";
             for (size_t i = 0; i < bursts.size(); ++i) {
                 const auto& b = bursts[i];
@@ -1430,7 +1545,10 @@ int main(int argc, char* argv[]) {
                     << ", \"rms_r\": " << b.rms_r << ", \"max_lr_diff\": " << b.max_lr_diff
                     << ", \"channel_role\": \"" << b.channel_role << "\", \"ducking\": "
                     << (b.ducking ? "true" : "false") << ", \"ducking_mixed\": "
-                    << (b.ducking_mixed ? "true" : "false") << "}";
+                    << (b.ducking_mixed ? "true" : "false") << ", \"volume\": "
+                    << static_cast<unsigned>(b.volume) << ", \"muted\": "
+                    << (b.muted ? "true" : "false") << ", \"gain_mixed\": "
+                    << (b.gain_mixed ? "true" : "false") << "}";
                 if (i + 1 < bursts.size()) {
                     out << ",";
                 }
