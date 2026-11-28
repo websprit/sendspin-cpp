@@ -86,6 +86,11 @@ struct UdpTimeSyncFilterConfig {
     /// Consecutive outlier rejections that trigger baseline re-anchoring (prevents deadlock
     /// if the link's steady-state latency permanently rises).
     size_t max_consecutive_outliers{8};
+    /// Floor for reported measurement max_error_us fed into SendspinTimeFilter.
+    /// Prevents ultra-low RTT links (e.g. Linux loopback / wired LAN at 2-10 us RTT) from
+    /// collapsing measurement variance to ~0 and triggering Kalman adaptive forgetting on
+    /// normal microsecond OS scheduling jitter.
+    int64_t min_error_bound_us{50};
 };
 
 /// @brief Pure-logic RTT outlier gate that shields SendspinTimeFilter from Wi-Fi/BT spikes.
@@ -166,6 +171,14 @@ public:
         return this->running_.load(std::memory_order_acquire);
     }
 
+    uint64_t accepted_count() const {
+        return this->accepted_count_.load(std::memory_order_relaxed);
+    }
+
+    uint64_t rejected_outlier_count() const {
+        return this->rejected_outlier_count_.load(std::memory_order_relaxed);
+    }
+
     /// @brief Performs a single synchronous UDP 4-timestamp exchange without starting a thread.
     /// Useful for deterministic integration tests and one-shot diagnostics.
     static std::optional<UdpSyncMeasurement> probe_once(const std::string& server_ip,
@@ -195,6 +208,8 @@ private:
     int sockfd_{-1};
     std::atomic<bool> stop_requested_{false};
     std::atomic<bool> running_{false};
+    std::atomic<uint64_t> accepted_count_{0};
+    std::atomic<uint64_t> rejected_outlier_count_{0};
     std::thread worker_{};
 };
 

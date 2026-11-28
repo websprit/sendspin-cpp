@@ -138,6 +138,40 @@ TEST(UdpTimeSyncFilterTest, ReanchorsBaselineAfterSustainedLatencyShift) {
     EXPECT_EQ(filter.min_rtt_us(), 15000LL);
 }
 
+TEST(UdpTimeSyncFilterTest, UltraLowRttDoesNotCauseKalmanForgettingDivergence) {
+    // Regression test for Linux loopback / wired LAN where RTT is 2-6 us:
+    // without a measurement error floor, normal +/-15 us OS scheduling jitter exceeds
+    // max_error * adaptive_cutoff and explodes the Kalman drift estimate by thousands of ppm.
+    UdpTimeSyncFilter filter;
+    SendspinTimeFilter kalman;
+
+    const int64_t true_offset_us = -800000000000LL;
+    int64_t client_t = 1000000LL;
+    static constexpr int64_t JITTER_US[] = {0, 8, -12, 15, -6, 11, -14, 9, -4, 13};
+
+    for (int i = 0; i < 40; ++i) {
+        client_t += (i < 6) ? 20000LL : 500000LL;
+        const int64_t jitter = JITTER_US[i % 10];
+        const int64_t t1 = client_t;
+        const int64_t t2 = t1 + 2 + jitter + true_offset_us;
+        const int64_t t3 = t2 + 1;
+        const int64_t t4 = t1 + 5;  // RTT = 4 us
+
+        auto m = filter.process_timestamps(t1, t2, t3, t4);
+        ASSERT_TRUE(m.has_value());
+        EXPECT_GE(m->max_error_us, 50LL);
+        kalman.update(m->offset_us, m->max_error_us, m->client_recv_us);
+
+        // Predict 500 ms ahead after warm-up: must never jump by milliseconds.
+        if (i >= 6) {
+            const int64_t future_client = client_t + 500000LL;
+            const int64_t predicted_server = kalman.compute_server_time(future_client);
+            const int64_t err_us = std::abs(predicted_server - (future_client + true_offset_us));
+            EXPECT_LT(err_us, 200LL) << "Kalman drift diverged at sample i=" << i;
+        }
+    }
+}
+
 TEST(UdpTimeSyncProtocolTest, ParsesOptionalUdpSyncPortFromServerHello) {
     JsonDocument doc;
     ASSERT_FALSE(deserializeJson(doc, R"({

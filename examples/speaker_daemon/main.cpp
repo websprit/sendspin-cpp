@@ -19,12 +19,22 @@
 #include "playout_observation_utils.h"
 #include "portaudio_sink.h"
 #endif
+#ifdef SENDSPIN_HAS_ALSA
+#include "alsa_playout_adapter.h"
+#include <alsa/asoundlib.h>
+#endif
 
 #include <getopt.h>
+#ifdef __linux__
+#include <pthread.h>
+#include <sched.h>
+#include <sys/mman.h>
+#endif
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -72,10 +82,16 @@ struct SpeakerOptions {
     ChannelRole initial_channel_role{ChannelRole::STEREO};
     std::string preferred_codec{"opus"};
     std::string sink_mode{"virtual"};
+    std::string alsa_device{"default"};
     double clock_drift_ppm{0.0};
     uint32_t period_frames{768};
     uint32_t period_count{4};
+    int rt_priority{0};
+    bool auto_reconnect{false};
     bool enable_udp_sync{true};
+    uint16_t udp_sync_port_override{0};
+    uint32_t udp_heartbeat_interval_ms{500};
+    uint32_t udp_heartbeat_timeout_ms{3000};
     bool enable_software_volume{false};
     double duration_sec{0.0};
     bool has_duck_window{false};
@@ -96,11 +112,18 @@ void print_usage(const char* prog) {
             "  --listen-port PORT           Local WS listen port (default: 18928)\n"
             "  --channel-role ROLE          Initial channel role: stereo|left|right|mono\n"
             "  --codec CODEC                Preferred codec: opus|pcm|flac (default: opus)\n"
-            "  --sink MODE                  Audio output: virtual|portaudio (default: virtual)\n"
+            "  --sink MODE                  Audio output: virtual|portaudio|alsa (default: virtual)\n"
+            "  --alsa-device DEV            ALSA PCM device for --sink alsa (default: default)\n"
             "  --clock-drift-ppm PPM        Simulated DAC crystal drift in ppm (virtual sink)\n"
-            "  --period-frames N            Virtual DAC period in frames (default: 768 = 16ms@48k)\n"
+            "  --period-frames N            Audio period in frames (default: 768 = 16ms@48k)\n"
+            "  --periods N                  Audio ring period count (default: 4 = 64ms@48k)\n"
+            "  --rt-priority PRIO           Linux SCHED_FIFO priority 1..99 for audio thread (default: 0)\n"
+            "  --reconnect                  Auto-reconnect with backoff if the NAS server disconnects\n"
             "  --software-volume            Enable (vol/100)^1.5 software volume + 10ms ramp\n"
             "  --no-udp-sync                Disable out-of-band UDP 4-timestamp sync client\n"
+            "  --udp-sync-port-override P   Route UDP sync traffic to local proxy port P\n"
+            "  --udp-heartbeat-interval-ms  UDP sync heartbeat interval in ms (default: 500)\n"
+            "  --udp-heartbeat-timeout-ms   UDP sync heartbeat timeout in ms (default: 3000)\n"
             "  --duration-sec SEC           Auto-exit after SEC seconds (0 = run until signal)\n"
             "  --duck-window S:E:DB         Trigger local ducking between S and E sec at DB dB\n"
             "  --stats-json PATH            Write structured E2E telemetry JSON on exit\n"
@@ -451,11 +474,15 @@ private:
         std::vector<uint8_t> period_buf(period_bytes, 0);
         std::vector<uint8_t> period_meta(this->period_frames_, 0);
 
-        // Wait until the first chunk is written by SyncTask (ALSA start_threshold analog).
+        // Wait until at least 2 periods (32 ms) are prefilled before starting DMA consumption,
+        // matching ALSA start_threshold behavior on RK3308.
+        const size_t start_threshold_bytes =
+            std::min(this->ring_capacity_bytes_, period_bytes * 2U);
         {
             std::unique_lock<std::mutex> lock(this->mu_);
-            this->cv_.wait(lock, [this]() {
-                return this->stop_flag_.load(std::memory_order_acquire) || this->started_playout_;
+            this->cv_.wait(lock, [this, start_threshold_bytes]() {
+                return this->stop_flag_.load(std::memory_order_acquire) ||
+                       (this->started_playout_ && this->used_bytes_ >= start_threshold_bytes);
             });
             if (this->stop_flag_.load(std::memory_order_acquire)) {
                 return;
@@ -540,7 +567,11 @@ private:
                     .underrun = false,
                 });
             } else {
-                this->total_underruns_.fetch_add(1, std::memory_order_relaxed);
+                const uint64_t u = this->total_underruns_.fetch_add(1, std::memory_order_relaxed) + 1;
+                fprintf(stderr, "[virtual_sink] underrun #%llu at played_frames=%llu\n",
+                        static_cast<unsigned long long>(u),
+                        static_cast<unsigned long long>(
+                            this->total_played_frames_.load(std::memory_order_relaxed)));
             }
         }
     }
@@ -610,6 +641,230 @@ std::string json_escape(const std::string& s) {
     return out;
 }
 
+void apply_realtime_audio_priority(int rt_priority) {
+    if (rt_priority <= 0) {
+        return;
+    }
+#ifdef __linux__
+    const int min_prio = sched_get_priority_min(SCHED_FIFO);
+    const int max_prio = sched_get_priority_max(SCHED_FIFO);
+    const int clamped = std::clamp(rt_priority, min_prio, max_prio);
+    struct sched_param param {};
+    param.sched_priority = clamped;
+    const int rc = pthread_setschedparam(pthread_self(), SCHED_FIFO, &param);
+    if (rc == 0) {
+        fprintf(stderr, "[rt] promoted audio thread to SCHED_FIFO priority=%d\n", clamped);
+    } else {
+        fprintf(stderr,
+                "[rt] SCHED_FIFO priority=%d unavailable (%s); continuing with default scheduler\n",
+                clamped, std::strerror(rc));
+    }
+#else
+    (void)rt_priority;
+#endif
+}
+
+#ifdef SENDSPIN_HAS_ALSA
+/// @brief Production Linux ALSA PCM sink with hardware monotonic timestamp feedback for RK3308.
+class AlsaSink {
+public:
+    AlsaSink(PlayerRole& player, std::string device, uint32_t period_frames, uint32_t period_count,
+             int rt_priority)
+        : player_(player),
+          device_(std::move(device)),
+          period_frames_(period_frames == 0 ? 768U : period_frames),
+          period_count_(period_count < 2 ? 4U : period_count),
+          rt_priority_(rt_priority) {}
+
+    ~AlsaSink() {
+        this->stop();
+    }
+
+    bool configure(uint32_t sample_rate, uint8_t channels, uint8_t bit_depth) {
+        std::lock_guard<std::mutex> lock(this->mu_);
+        this->close_locked();
+
+        const uint32_t rate = sample_rate == 0 ? 48000U : sample_rate;
+        const uint8_t ch = channels == 0 ? 2U : channels;
+        const uint8_t bits = bit_depth == 0 ? 16U : bit_depth;
+
+        snd_pcm_format_t format = SND_PCM_FORMAT_S16_LE;
+        size_t bps = 2;
+        if (bits == 24) {
+            format = SND_PCM_FORMAT_S24_3LE;
+            bps = 3;
+        } else if (bits == 32) {
+            format = SND_PCM_FORMAT_S32_LE;
+            bps = 4;
+        }
+
+        int rc = snd_pcm_open(&this->pcm_, this->device_.c_str(), SND_PCM_STREAM_PLAYBACK, 0);
+        if (rc < 0) {
+            fprintf(stderr, "[alsa] failed to open '%s': %s\n", this->device_.c_str(),
+                    snd_strerror(rc));
+            this->pcm_ = nullptr;
+            return false;
+        }
+
+        snd_pcm_hw_params_t* hw = nullptr;
+        snd_pcm_hw_params_alloca(&hw);
+        rc = snd_pcm_hw_params_any(this->pcm_, hw);
+        if (rc >= 0) {
+            rc = snd_pcm_hw_params_set_access(this->pcm_, hw, SND_PCM_ACCESS_RW_INTERLEAVED);
+        }
+        if (rc >= 0) {
+            rc = snd_pcm_hw_params_set_format(this->pcm_, hw, format);
+        }
+        if (rc >= 0) {
+            rc = snd_pcm_hw_params_set_channels(this->pcm_, hw, ch);
+        }
+        unsigned int actual_rate = rate;
+        if (rc >= 0) {
+            rc = snd_pcm_hw_params_set_rate_near(this->pcm_, hw, &actual_rate, nullptr);
+        }
+        snd_pcm_uframes_t period = this->period_frames_;
+        if (rc >= 0) {
+            rc = snd_pcm_hw_params_set_period_size_near(this->pcm_, hw, &period, nullptr);
+        }
+        snd_pcm_uframes_t buffer = period * this->period_count_;
+        if (rc >= 0) {
+            rc = snd_pcm_hw_params_set_buffer_size_near(this->pcm_, hw, &buffer);
+        }
+        if (rc >= 0) {
+            rc = snd_pcm_hw_params(this->pcm_, hw);
+        }
+        if (rc < 0) {
+            fprintf(stderr, "[alsa] failed to configure hw_params on '%s': %s\n",
+                    this->device_.c_str(), snd_strerror(rc));
+            this->close_locked();
+            return false;
+        }
+
+        snd_pcm_sw_params_t* sw = nullptr;
+        snd_pcm_sw_params_alloca(&sw);
+        const snd_pcm_uframes_t start_threshold = std::min(buffer, period * 2U);
+        rc = snd_pcm_sw_params_current(this->pcm_, sw);
+        if (rc >= 0) {
+            rc = snd_pcm_sw_params_set_start_threshold(this->pcm_, sw, start_threshold);
+        }
+        if (rc >= 0) {
+            rc = snd_pcm_sw_params_set_avail_min(this->pcm_, sw, period);
+        }
+        if (rc >= 0) {
+            rc = snd_pcm_sw_params(this->pcm_, sw);
+        }
+        if (rc < 0) {
+            fprintf(stderr, "[alsa] warning: sw_params setup failed on '%s': %s\n",
+                    this->device_.c_str(), snd_strerror(rc));
+        }
+
+        this->bytes_per_frame_ = static_cast<size_t>(ch) * bps;
+        this->adapter_ = std::make_unique<AlsaPlayoutAdapter>(AlsaPlayoutAdapter::Config{
+            .pcm = this->pcm_,
+            .channels = ch,
+            .bytes_per_sample = static_cast<uint16_t>(bps),
+            .write_timeout_ms = 100,
+            .timestamp_error_bound_us = 1000,
+            .on_observation =
+                [this](const PlayoutObservation& obs) {
+                    if (obs.underrun) {
+                        this->total_underruns_.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    if (obs.frames_played > 0) {
+                        this->total_observed_frames_.fetch_add(obs.frames_played,
+                                                               std::memory_order_relaxed);
+                    }
+                    this->player_.notify_playout_observed(obs);
+                },
+        });
+        const int ts_rc = this->adapter_->configure_monotonic_timestamps();
+        if (ts_rc < 0) {
+            fprintf(stderr,
+                    "[alsa] warning: monotonic htimestamp unavailable on '%s' (%s); using fallback\n",
+                    this->device_.c_str(), snd_strerror(ts_rc));
+        }
+        this->adapter_->reset(this->player_.playout_generation());
+
+        rc = snd_pcm_prepare(this->pcm_);
+        if (rc < 0) {
+            fprintf(stderr, "[alsa] snd_pcm_prepare failed on '%s': %s\n", this->device_.c_str(),
+                    snd_strerror(rc));
+            this->close_locked();
+            return false;
+        }
+
+        fprintf(stderr,
+                "[alsa] opened '%s': %uHz %uch %u-bit period=%lu buffer=%lu start_threshold=%lu\n",
+                this->device_.c_str(), actual_rate, ch, bits, static_cast<unsigned long>(period),
+                static_cast<unsigned long>(buffer), static_cast<unsigned long>(start_threshold));
+        return true;
+    }
+
+    size_t write(const uint8_t* data, size_t len, uint32_t /*timeout_ms*/) {
+        if (!this->rt_applied_.exchange(true, std::memory_order_acq_rel)) {
+            apply_realtime_audio_priority(this->rt_priority_);
+        }
+        std::lock_guard<std::mutex> lock(this->mu_);
+        if (this->pcm_ == nullptr || !this->adapter_ || data == nullptr ||
+            this->bytes_per_frame_ == 0) {
+            return 0;
+        }
+        const snd_pcm_uframes_t frames = len / this->bytes_per_frame_;
+        if (frames == 0) {
+            return 0;
+        }
+        const snd_pcm_sframes_t written = this->adapter_->write_interleaved(data, frames);
+        if (written <= 0) {
+            return 0;
+        }
+        this->total_written_frames_.fetch_add(static_cast<uint64_t>(written),
+                                              std::memory_order_relaxed);
+        return static_cast<size_t>(written) * this->bytes_per_frame_;
+    }
+
+    void stop() {
+        std::lock_guard<std::mutex> lock(this->mu_);
+        this->close_locked();
+    }
+
+    uint64_t total_played_frames() const {
+        const uint64_t observed = this->total_observed_frames_.load(std::memory_order_relaxed);
+        if (observed > 0) {
+            return observed;
+        }
+        return this->total_written_frames_.load(std::memory_order_relaxed);
+    }
+
+    uint64_t total_underruns() const {
+        return this->total_underruns_.load(std::memory_order_relaxed);
+    }
+
+private:
+    void close_locked() {
+        this->adapter_.reset();
+        if (this->pcm_ != nullptr) {
+            snd_pcm_drop(this->pcm_);
+            snd_pcm_close(this->pcm_);
+            this->pcm_ = nullptr;
+        }
+    }
+
+    PlayerRole& player_;
+    std::string device_;
+    uint32_t period_frames_{768};
+    uint32_t period_count_{4};
+    int rt_priority_{0};
+    std::mutex mu_;
+    snd_pcm_t* pcm_{nullptr};
+    std::unique_ptr<AlsaPlayoutAdapter> adapter_{};
+    size_t bytes_per_frame_{4};
+    std::atomic<bool> rt_applied_{false};
+    std::atomic<uint64_t> total_written_frames_{0};
+    std::atomic<uint64_t> total_observed_frames_{0};
+    std::atomic<uint64_t> total_underruns_{0};
+};
+#endif  // SENDSPIN_HAS_ALSA
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -635,6 +890,13 @@ int main(int argc, char* argv[]) {
         {"duck-window", required_argument, nullptr, 13},
         {"stats-json", required_argument, nullptr, 14},
         {"log-level", required_argument, nullptr, 15},
+        {"udp-sync-port-override", required_argument, nullptr, 16},
+        {"udp-heartbeat-interval-ms", required_argument, nullptr, 17},
+        {"udp-heartbeat-timeout-ms", required_argument, nullptr, 18},
+        {"alsa-device", required_argument, nullptr, 19},
+        {"periods", required_argument, nullptr, 20},
+        {"rt-priority", required_argument, nullptr, 21},
+        {"reconnect", no_argument, nullptr, 22},
         {"help", no_argument, nullptr, 'h'},
         {nullptr, 0, nullptr, 0},
     };
@@ -707,6 +969,30 @@ int main(int argc, char* argv[]) {
                     return 1;
                 }
                 break;
+            case 16:
+                opts.udp_sync_port_override =
+                    static_cast<uint16_t>(std::strtoul(optarg, nullptr, 10));
+                break;
+            case 17:
+                opts.udp_heartbeat_interval_ms =
+                    static_cast<uint32_t>(std::strtoul(optarg, nullptr, 10));
+                break;
+            case 18:
+                opts.udp_heartbeat_timeout_ms =
+                    static_cast<uint32_t>(std::strtoul(optarg, nullptr, 10));
+                break;
+            case 19:
+                opts.alsa_device = optarg;
+                break;
+            case 20:
+                opts.period_count = static_cast<uint32_t>(std::strtoul(optarg, nullptr, 10));
+                break;
+            case 21:
+                opts.rt_priority = static_cast<int>(std::strtol(optarg, nullptr, 10));
+                break;
+            case 22:
+                opts.auto_reconnect = true;
+                break;
             case 'h':
             default:
                 print_usage(argv[0]);
@@ -719,6 +1005,18 @@ int main(int argc, char* argv[]) {
         print_usage(argv[0]);
         return 1;
     }
+
+#ifdef __linux__
+    if (opts.rt_priority > 0) {
+        if (mlockall(MCL_CURRENT | MCL_FUTURE) != 0) {
+            fprintf(stderr, "[rt] mlockall skipped (%s)\n", std::strerror(errno));
+        }
+    }
+#else
+    if (opts.rt_priority > 0) {
+        apply_realtime_audio_priority(opts.rt_priority);
+    }
+#endif
 
     SendspinClient::set_log_level(opts.log_level);
 
@@ -766,6 +1064,12 @@ int main(int argc, char* argv[]) {
     VirtualPacedSink virtual_sink(player, opts.clock_drift_ppm, opts.period_frames,
                                   opts.period_count);
     const bool use_portaudio = (opts.sink_mode == "portaudio");
+    const bool use_alsa = (opts.sink_mode == "alsa");
+    if (!use_portaudio && !use_alsa && opts.sink_mode != "virtual") {
+        fprintf(stderr, "Error: unsupported --sink mode '%s' (expected virtual|portaudio|alsa)\n",
+                opts.sink_mode.c_str());
+        return 1;
+    }
 #ifdef SENDSPIN_HAS_PORTAUDIO
     PortAudioSink pa_sink;
     SendspinExamplePlayoutObserver pa_observer(player);
@@ -776,7 +1080,16 @@ int main(int argc, char* argv[]) {
     }
 #else
     if (use_portaudio) {
-        fprintf(stderr, "Error: PortAudio not compiled in; use --sink virtual\n");
+        fprintf(stderr, "Error: PortAudio not compiled in; use --sink virtual or --sink alsa\n");
+        return 1;
+    }
+#endif
+#ifdef SENDSPIN_HAS_ALSA
+    AlsaSink alsa_sink(player, opts.alsa_device, opts.period_frames, opts.period_count,
+                       opts.rt_priority);
+#else
+    if (use_alsa) {
+        fprintf(stderr, "Error: Linux ALSA backend not compiled in on this platform\n");
         return 1;
     }
 #endif
@@ -789,29 +1102,45 @@ int main(int argc, char* argv[]) {
         PlayerRole& player;
         VirtualPacedSink& virtual_sink;
         bool use_portaudio;
+        bool use_alsa;
 #ifdef SENDSPIN_HAS_PORTAUDIO
         PortAudioSink& pa_sink;
         SendspinExamplePlayoutObserver& pa_observer;
 #endif
+#ifdef SENDSPIN_HAS_ALSA
+        AlsaSink& alsa_sink;
+#endif
         std::atomic<uint64_t>& role_changes;
         std::atomic<uint64_t>& stream_starts;
 
-        RunnerPlayerListener(PlayerRole& p, VirtualPacedSink& vs, bool use_pa,
+        RunnerPlayerListener(PlayerRole& p, VirtualPacedSink& vs, bool use_pa, bool use_al,
 #ifdef SENDSPIN_HAS_PORTAUDIO
                              PortAudioSink& pa, SendspinExamplePlayoutObserver& obs,
+#endif
+#ifdef SENDSPIN_HAS_ALSA
+                             AlsaSink& al,
 #endif
                              std::atomic<uint64_t>& rc, std::atomic<uint64_t>& ss)
             : player(p),
               virtual_sink(vs),
               use_portaudio(use_pa),
+              use_alsa(use_al),
 #ifdef SENDSPIN_HAS_PORTAUDIO
               pa_sink(pa),
               pa_observer(obs),
+#endif
+#ifdef SENDSPIN_HAS_ALSA
+              alsa_sink(al),
 #endif
               role_changes(rc),
               stream_starts(ss) {}
 
         size_t on_audio_write(uint8_t* data, size_t length, uint32_t timeout_ms) override {
+#ifdef SENDSPIN_HAS_ALSA
+            if (use_alsa) {
+                return alsa_sink.write(data, length, timeout_ms);
+            }
+#endif
 #ifdef SENDSPIN_HAS_PORTAUDIO
             if (use_portaudio) {
                 return pa_sink.write(data, length, timeout_ms);
@@ -830,6 +1159,12 @@ int main(int argc, char* argv[]) {
                     params.codec.has_value() && *params.codec == SendspinCodecFormat::OPUS ? "opus"
                                                                                            : "pcm",
                     rate, ch, bits, channel_role_to_cstr(player.get_channel_role()));
+#ifdef SENDSPIN_HAS_ALSA
+            if (use_alsa) {
+                alsa_sink.configure(rate, ch, bits);
+                return;
+            }
+#endif
 #ifdef SENDSPIN_HAS_PORTAUDIO
             if (use_portaudio) {
                 pa_observer.reset_for_stream();
@@ -841,6 +1176,12 @@ int main(int argc, char* argv[]) {
         }
 
         void on_stream_end() override {
+#ifdef SENDSPIN_HAS_ALSA
+            if (use_alsa) {
+                alsa_sink.stop();
+                return;
+            }
+#endif
 #ifdef SENDSPIN_HAS_PORTAUDIO
             if (use_portaudio) {
                 pa_sink.clear();
@@ -892,9 +1233,13 @@ int main(int argc, char* argv[]) {
         player,
         virtual_sink,
         use_portaudio,
+        use_alsa,
 #ifdef SENDSPIN_HAS_PORTAUDIO
         pa_sink,
         pa_observer,
+#endif
+#ifdef SENDSPIN_HAS_ALSA
+        alsa_sink,
 #endif
         role_changes,
         stream_starts,
@@ -920,6 +1265,7 @@ int main(int argc, char* argv[]) {
     // Out-of-band UDP 4-timestamp sync client, started automatically once server/hello advertises
     // udp_sync_port.
     UdpTimeSyncClient udp_client;
+    uint16_t server_advertised_udp_port = 0;
     uint16_t active_udp_port = 0;
     std::atomic<uint64_t> udp_measurements{0};
     std::atomic<int64_t> udp_min_rtt_us{std::numeric_limits<int64_t>::max()};
@@ -928,23 +1274,51 @@ int main(int argc, char* argv[]) {
 
     const std::string server_ip = extract_host_from_ws_url(opts.url);
     const auto start_wall = std::chrono::steady_clock::now();
+    bool ever_connected = false;
+    auto disconnected_since = start_wall;
+    double reconnect_backoff_sec = 2.0;
 
     while (g_running.load(std::memory_order_acquire)) {
         client->loop();
 
-        const auto elapsed =
-            std::chrono::duration<double>(std::chrono::steady_clock::now() - start_wall).count();
+        const auto now_wall = std::chrono::steady_clock::now();
+        const auto elapsed = std::chrono::duration<double>(now_wall - start_wall).count();
+
+        if (client->is_connected()) {
+            ever_connected = true;
+            disconnected_since = now_wall;
+            reconnect_backoff_sec = 2.0;
+        } else {
+            if (active_udp_port != 0) {
+                udp_client.stop();
+                active_udp_port = 0;
+            }
+            if (opts.auto_reconnect && ever_connected) {
+                const double offline_sec =
+                    std::chrono::duration<double>(now_wall - disconnected_since).count();
+                if (offline_sec >= reconnect_backoff_sec) {
+                    fprintf(stderr, "[%s] connection lost for %.1fs; reconnecting to %s...\n",
+                            opts.client_id.c_str(), offline_sec, opts.url.c_str());
+                    client->connect_to(opts.url);
+                    disconnected_since = now_wall;
+                    reconnect_backoff_sec = std::min(reconnect_backoff_sec * 2.0, 8.0);
+                }
+            }
+        }
 
         if (opts.enable_udp_sync && active_udp_port == 0 && client->is_connected()) {
             auto info = client->get_server_information();
             if (info.has_value() && info->udp_sync_port.has_value() && *info->udp_sync_port > 0) {
-                active_udp_port = *info->udp_sync_port;
+                server_advertised_udp_port = *info->udp_sync_port;
+                const uint16_t target_udp_port = opts.udp_sync_port_override != 0
+                                                     ? opts.udp_sync_port_override
+                                                     : server_advertised_udp_port;
                 UdpTimeSyncClientConfig ucfg;
                 ucfg.server_ip = server_ip;
-                ucfg.server_port = active_udp_port;
+                ucfg.server_port = target_udp_port;
                 ucfg.client_id = opts.client_id;
-                ucfg.heartbeat_interval_ms = 500;
-                ucfg.heartbeat_timeout_ms = 3000;
+                ucfg.heartbeat_interval_ms = opts.udp_heartbeat_interval_ms;
+                ucfg.heartbeat_timeout_ms = opts.udp_heartbeat_timeout_ms;
                 ucfg.initial_burst_count = 8;
                 ucfg.initial_burst_spacing_ms = 20;
                 ucfg.steady_probes_per_tick = 3;
@@ -962,8 +1336,11 @@ int main(int argc, char* argv[]) {
                                                                     m.client_recv_us);
                         },
                         [&]() { udp_timeouts.fetch_add(1, std::memory_order_relaxed); })) {
-                    fprintf(stderr, "[%s] UDP 4-timestamp sync started -> %s:%u\n",
-                            opts.client_id.c_str(), server_ip.c_str(), active_udp_port);
+                    active_udp_port = target_udp_port;
+                    fprintf(stderr,
+                            "[%s] UDP 4-timestamp sync started -> %s:%u (server advertised :%u)\n",
+                            opts.client_id.c_str(), server_ip.c_str(), active_udp_port,
+                            server_advertised_udp_port);
                 }
             }
         }
@@ -991,24 +1368,38 @@ int main(int argc, char* argv[]) {
     // 1. Stop UDP thread so no more measurements enter client.
     // 2. Disconnect and destroy SendspinClient (joins SyncTask & WS threads) BEFORE listeners/sinks.
     // 3. Stop virtual sink after SyncTask has exited.
+    const uint64_t udp_rejected_outliers = udp_client.rejected_outlier_count();
     udp_client.stop();
     client->disconnect(SendspinGoodbyeReason::SHUTDOWN);
     virtual_sink.stop();  // Unblocks any in-flight on_audio_write immediately
-    client.reset();       // Joins SyncTask while virtual_sink & listeners are still alive
+    client.reset();       // Joins SyncTask while sinks & listeners are still alive
+#ifdef SENDSPIN_HAS_ALSA
+    alsa_sink.stop();
+#endif
 
     const int64_t min_rtt = udp_min_rtt_us.load(std::memory_order_relaxed);
     const int64_t reported_min_rtt = (min_rtt == std::numeric_limits<int64_t>::max()) ? -1 : min_rtt;
     const auto bursts = virtual_sink.bursts();
+    uint64_t reported_played_frames = virtual_sink.total_played_frames();
+    uint64_t reported_underruns = virtual_sink.total_underruns();
+#ifdef SENDSPIN_HAS_ALSA
+    if (use_alsa) {
+        reported_played_frames = alsa_sink.total_played_frames();
+        reported_underruns = alsa_sink.total_underruns();
+    }
+#endif
 
     fprintf(stderr,
-            "[%s] summary: udp_port=%u udp_samples=%llu min_rtt_us=%lld played_frames=%llu "
-            "underruns=%llu final_role=%s bursts=%zu\n",
-            opts.client_id.c_str(), active_udp_port,
-            static_cast<unsigned long long>(udp_measurements.load()),
+            "[%s] summary: sink=%s udp_port=%u udp_target=%u udp_samples=%llu "
+            "rejected_outliers=%llu min_rtt_us=%lld played_frames=%llu underruns=%llu "
+            "final_role=%s bursts=%zu\n",
+            opts.client_id.c_str(), opts.sink_mode.c_str(), server_advertised_udp_port,
+            active_udp_port, static_cast<unsigned long long>(udp_measurements.load()),
+            static_cast<unsigned long long>(udp_rejected_outliers),
             static_cast<long long>(reported_min_rtt),
-            static_cast<unsigned long long>(virtual_sink.total_played_frames()),
-            static_cast<unsigned long long>(virtual_sink.total_underruns()),
-            final_role_str.c_str(), bursts.size());
+            static_cast<unsigned long long>(reported_played_frames),
+            static_cast<unsigned long long>(reported_underruns), final_role_str.c_str(),
+            bursts.size());
 
     if (!opts.stats_json_path.empty()) {
         std::ofstream out(opts.stats_json_path);
@@ -1016,9 +1407,12 @@ int main(int argc, char* argv[]) {
             out << "{\n";
             out << "  \"client_id\": \"" << json_escape(opts.client_id) << "\",\n";
             out << "  \"name\": \"" << json_escape(opts.name) << "\",\n";
+            out << "  \"sink\": \"" << json_escape(opts.sink_mode) << "\",\n";
             out << "  \"clock_drift_ppm\": " << opts.clock_drift_ppm << ",\n";
-            out << "  \"udp_sync_port\": " << active_udp_port << ",\n";
+            out << "  \"udp_sync_port\": " << server_advertised_udp_port << ",\n";
+            out << "  \"udp_target_port\": " << active_udp_port << ",\n";
             out << "  \"udp_measurements\": " << udp_measurements.load() << ",\n";
+            out << "  \"udp_rejected_outliers\": " << udp_rejected_outliers << ",\n";
             out << "  \"udp_min_rtt_us\": " << reported_min_rtt << ",\n";
             out << "  \"udp_last_offset_us\": " << udp_last_offset_us.load() << ",\n";
             out << "  \"kalman_error_us\": " << last_sync_error_us.load() << ",\n";
@@ -1026,8 +1420,8 @@ int main(int argc, char* argv[]) {
             out << "  \"stream_starts\": " << stream_starts.load() << ",\n";
             out << "  \"role_changes\": " << role_changes.load() << ",\n";
             out << "  \"final_channel_role\": \"" << final_role_str << "\",\n";
-            out << "  \"played_frames\": " << virtual_sink.total_played_frames() << ",\n";
-            out << "  \"underruns\": " << virtual_sink.total_underruns() << ",\n";
+            out << "  \"played_frames\": " << reported_played_frames << ",\n";
+            out << "  \"underruns\": " << reported_underruns << ",\n";
             out << "  \"bursts\": [\n";
             for (size_t i = 0; i < bursts.size(); ++i) {
                 const auto& b = bursts[i];

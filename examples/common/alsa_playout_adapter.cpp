@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "alsa_playout_adapter.h"
+#include "sendspin/types.h"
 
 #include <algorithm>
 #include <chrono>

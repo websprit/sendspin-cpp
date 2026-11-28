@@ -195,9 +195,10 @@ std::optional<UdpSyncMeasurement> UdpTimeSyncFilter::process_timestamps(int64_t 
 
     // Exact integer NTP offset: ((t2 - t1) + (t3 - t4)) / 2
     const int64_t offset_us = ((t2_us - t1_us) + (t3_us - t4_us)) / 2;
+    const int64_t min_err = std::max<int64_t>(this->config_.min_error_bound_us, 1LL);
     return UdpSyncMeasurement{
         .offset_us = offset_us,
-        .max_error_us = rtt_us / 2,
+        .max_error_us = std::max<int64_t>(rtt_us / 2, min_err),
         .rtt_us = rtt_us,
         .client_recv_us = t4_us,
     };
@@ -266,6 +267,8 @@ bool UdpTimeSyncClient::start(UdpTimeSyncClientConfig config, MeasurementCallbac
     this->on_measurement_ = std::move(on_measurement);
     this->on_timeout_ = std::move(on_timeout);
     this->filter_ = UdpTimeSyncFilter(this->config_.filter);
+    this->accepted_count_.store(0, std::memory_order_relaxed);
+    this->rejected_outlier_count_.store(0, std::memory_order_relaxed);
     this->device_hash_ = fnv1a_32(this->config_.client_id);
     this->sockfd_ = fd;
     this->stop_requested_.store(false, std::memory_order_release);
@@ -356,6 +359,12 @@ void UdpTimeSyncClient::run_loop() {
     bool timeout_notified = false;
 
     // Phase 1: Initial rapid convergence burst.
+    // Collect the burst first so the lowest-RTT samples establish the baseline window
+    // before evaluating any cold-start congestion spikes (prevents an initial 20+ ms
+    // asymmetric Wi-Fi burst from poisoning the Kalman filter).
+    std::vector<RawExchange> initial_samples;
+    initial_samples.reserve(static_cast<size_t>(this->config_.initial_burst_count) + 4U);
+    int64_t best_initial_rtt = std::numeric_limits<int64_t>::max();
     for (uint8_t i = 0; i < this->config_.initial_burst_count &&
                         !this->stop_requested_.load(std::memory_order_acquire);
          ++i) {
@@ -364,16 +373,84 @@ void UdpTimeSyncClient::run_loop() {
         if (raw.has_value()) {
             last_reply_us = raw->t4_us;
             timeout_notified = false;
-            auto filtered =
-                this->filter_.process_timestamps(raw->t1_us, raw->t2_us, raw->t3_us, raw->t4_us);
-            if (filtered.has_value() && this->on_measurement_) {
-                this->on_measurement_(*filtered);
-            }
+            best_initial_rtt = std::min(best_initial_rtt, raw->rtt_us);
+            initial_samples.push_back(*raw);
         }
         if (this->config_.initial_burst_spacing_ms > 0 &&
             !this->stop_requested_.load(std::memory_order_acquire)) {
             std::this_thread::sleep_for(
                 std::chrono::milliseconds(this->config_.initial_burst_spacing_ms));
+        }
+    }
+
+    // If every cold-start probe landed inside a sustained Wi-Fi congestion burst
+    // (best RTT > 12 ms), send up to 4 follow-up probes spaced across ~400 ms to catch
+    // a clean channel window before seeding the filter.
+    if (best_initial_rtt > 12000 && !this->stop_requested_.load(std::memory_order_acquire)) {
+        for (uint8_t extra = 0;
+             extra < 4U && !this->stop_requested_.load(std::memory_order_acquire); ++extra) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            if (this->stop_requested_.load(std::memory_order_acquire)) {
+                break;
+            }
+            auto raw = this->exchange_on_socket(seq++, /*heartbeat=*/true,
+                                                this->config_.probe_timeout_ms);
+            if (raw.has_value()) {
+                last_reply_us = raw->t4_us;
+                timeout_notified = false;
+                best_initial_rtt = std::min(best_initial_rtt, raw->rtt_us);
+                initial_samples.push_back(*raw);
+                if (raw->rtt_us <= 8000) {
+                    break;
+                }
+            }
+        }
+    }
+
+    if (!initial_samples.empty() && !this->stop_requested_.load(std::memory_order_acquire)) {
+        std::vector<size_t> order(initial_samples.size());
+        for (size_t i = 0; i < order.size(); ++i) {
+            order[i] = i;
+        }
+        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+            return initial_samples[a].rtt_us < initial_samples[b].rtt_us;
+        });
+
+        // Feed lowest-RTT samples first to anchor the baseline window, then remaining
+        // samples so congestion spikes are gated out and counted as rejected outliers.
+        const size_t seed_count =
+            std::min(order.size(), std::max<size_t>(this->config_.filter.min_baseline_samples, 3U));
+        std::vector<size_t> seed_indices(order.begin(),
+                                         order.begin() + static_cast<ptrdiff_t>(seed_count));
+        std::sort(seed_indices.begin(), seed_indices.end());  // chronological among clean seeds
+
+        const int64_t seed_ceiling =
+            best_initial_rtt + this->config_.filter.outlier_margin_us;
+        for (size_t idx : seed_indices) {
+            const auto& s = initial_samples[idx];
+            // If fewer than 3 clean samples exist, avoid seeding obvious burst spikes into
+            // the Kalman filter unless it is the single best sample we have.
+            if (s.rtt_us > seed_ceiling && s.rtt_us > best_initial_rtt) {
+                continue;
+            }
+            auto filtered = this->filter_.process_timestamps(s.t1_us, s.t2_us, s.t3_us, s.t4_us);
+            this->accepted_count_.store(this->filter_.accepted_count(), std::memory_order_relaxed);
+            this->rejected_outlier_count_.store(this->filter_.rejected_outlier_count(),
+                                                std::memory_order_relaxed);
+            if (filtered.has_value() && this->on_measurement_) {
+                this->on_measurement_(*filtered);
+            }
+        }
+
+        for (size_t i = seed_count; i < order.size(); ++i) {
+            const auto& s = initial_samples[order[i]];
+            auto filtered = this->filter_.process_timestamps(s.t1_us, s.t2_us, s.t3_us, s.t4_us);
+            this->accepted_count_.store(this->filter_.accepted_count(), std::memory_order_relaxed);
+            this->rejected_outlier_count_.store(this->filter_.rejected_outlier_count(),
+                                                std::memory_order_relaxed);
+            if (filtered.has_value() && this->on_measurement_) {
+                this->on_measurement_(*filtered);
+            }
         }
     }
 
@@ -402,6 +479,9 @@ void UdpTimeSyncClient::run_loop() {
         if (best.has_value()) {
             auto filtered = this->filter_.process_timestamps(best->t1_us, best->t2_us, best->t3_us,
                                                              best->t4_us);
+            this->accepted_count_.store(this->filter_.accepted_count(), std::memory_order_relaxed);
+            this->rejected_outlier_count_.store(this->filter_.rejected_outlier_count(),
+                                                std::memory_order_relaxed);
             if (filtered.has_value() && this->on_measurement_) {
                 this->on_measurement_(*filtered);
             }
@@ -473,7 +553,7 @@ std::optional<UdpSyncMeasurement> UdpTimeSyncClient::probe_once(
     }
     return UdpSyncMeasurement{
         .offset_us = ((reply->t2_us - reply->t1_us) + (reply->t3_us - t4_us)) / 2,
-        .max_error_us = rtt / 2,
+        .max_error_us = std::max<int64_t>(rtt / 2, 50LL),
         .rtt_us = rtt,
         .client_recv_us = t4_us,
     };

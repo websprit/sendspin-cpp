@@ -19,3 +19,19 @@ if(PORTAUDIO_FOUND)
     target_link_libraries(sendspin_speaker PRIVATE ${PORTAUDIO_LINK_LIBRARIES})
     target_compile_definitions(sendspin_speaker PRIVATE SENDSPIN_HAS_PORTAUDIO=1)
 endif()
+
+# Optional Linux ALSA backend (production target for RK3308 / embedded Linux speakers).
+if(UNIX AND NOT APPLE)
+    find_package(ALSA QUIET)
+    if(ALSA_FOUND)
+        target_sources(sendspin_speaker PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../common/alsa_playout_adapter.cpp)
+        target_include_directories(sendspin_speaker PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/../common
+            ${ALSA_INCLUDE_DIRS})
+        target_link_libraries(sendspin_speaker PRIVATE ${ALSA_LIBRARIES})
+        target_compile_definitions(sendspin_speaker PRIVATE SENDSPIN_HAS_ALSA=1)
+        message(STATUS "sendspin_speaker: Linux ALSA backend enabled (${ALSA_LIBRARIES})")
+    else()
+        message(STATUS "sendspin_speaker: ALSA not found; building without --sink alsa")
+    endif()
+endif()
