@@ -263,6 +263,8 @@ inline const char* to_cstr(SendspinPlayerCommand cmd) {
             return "mute";
         case SendspinPlayerCommand::SET_STATIC_DELAY:
             return "set_static_delay";
+        case SendspinPlayerCommand::SET_CHANNEL_ROLE:
+            return "set_channel_role";
         default:
             return "unknown";
     }
@@ -277,6 +279,9 @@ inline std::optional<SendspinPlayerCommand> player_command_from_string(const std
     }
     if (str == "set_static_delay") {
         return SendspinPlayerCommand::SET_STATIC_DELAY;
+    }
+    if (str == "set_channel_role") {
+        return SendspinPlayerCommand::SET_CHANNEL_ROLE;
     }
     return std::nullopt;
 }

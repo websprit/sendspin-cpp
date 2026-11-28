@@ -41,6 +41,7 @@ enum class SendspinPlayerCommand : uint8_t {
     VOLUME,            // Set playback volume
     MUTE,              // Set mute state
     SET_STATIC_DELAY,  // Set static playback delay
+    SET_CHANNEL_ROLE,  // Set output channel routing role (stereo/left/right/mono)
 };
 
 /// @brief Stream parameters sent by the server in stream/start messages
@@ -50,6 +51,7 @@ struct ServerPlayerStreamObject {
     std::optional<uint8_t> channels;
     std::optional<uint8_t> bit_depth;
     std::optional<std::string> codec_header;
+    std::optional<ChannelRole> channel_role;
 
     bool is_complete() const {
         return codec.has_value() && sample_rate.has_value() && channels.has_value() &&
@@ -63,6 +65,7 @@ struct ServerPlayerCommandObject {
     std::optional<uint8_t> volume;
     std::optional<bool> mute;
     std::optional<uint16_t> static_delay_ms;
+    std::optional<ChannelRole> channel_role;
 };
 
 /// @brief Parsed server/command message envelope, containing per-role command objects
@@ -106,6 +109,10 @@ public:
 
     /// @brief Called when the static delay is changed by the server. Fires on the main loop thread
     virtual void on_static_delay_changed(uint16_t /*delay_ms*/) {}
+
+    /// @brief Called when the channel routing role is changed by the server. Fires on the main loop
+    /// thread
+    virtual void on_channel_role_changed(ChannelRole /*role*/) {}
 };
 
 /**
@@ -203,6 +210,16 @@ public:
     /// @param adjustable true if the delay can be adjusted at runtime
     void set_static_delay_adjustable(bool adjustable);
 
+    /// @brief Sets the active output channel routing role (STEREO/LEFT/RIGHT/MONO). Thread-safe.
+    /// Takes effect immediately on subsequent decoded chunks without interrupting playback or ASRC.
+    void set_channel_role(ChannelRole role);
+
+    /// @brief Enables or disables local ducking (e.g., voice wake-word / TTS prompt attenuation).
+    /// Thread-safe. Smoothly ramps output gain without interrupting PTS or ASRC clock lock.
+    /// @param active true to attenuate playback, false to restore normal gain
+    /// @param attenuation_db Negative dB attenuation while ducking is active (default -15.0 dB)
+    void set_ducking(bool active, float attenuation_db = -15.0f);
+
     // ========================================
     // Queries
     // ========================================
@@ -226,6 +243,15 @@ public:
     /// @brief Returns the current volume level
     /// @return Current volume level (0-100).
     uint8_t get_volume() const;
+
+    /// @brief Returns the currently active output channel routing role. Thread-safe.
+    ChannelRole get_channel_role() const;
+
+    /// @brief Returns true if voice/notification ducking is currently active. Thread-safe.
+    bool is_ducking() const;
+
+    /// @brief Returns the configured ducking attenuation in dB (<= 0.0f). Thread-safe.
+    float get_ducking_attenuation_db() const;
 
 private:
     std::unique_ptr<Impl> impl_;

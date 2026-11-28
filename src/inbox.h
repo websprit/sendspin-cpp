@@ -58,8 +58,9 @@ static constexpr uint32_t INBOX_TOPIC_PLAYER_STATE = 1U << 9;          // Player
 /// The `code` field on InboxEvent carries a role-local enum value (cast to/from uint8_t by the
 /// producer/consumer); the inbox does not interpret it.
 enum class InboxEventType : uint8_t {
-    TIME_RESPONSE,       // Time-sync measurement; payload in InboxEvent::time
-    PLAYER_STREAM,       // Player stream lifecycle; code = PlayerStreamCallbackType
+    TIME_RESPONSE,           // WebSocket burst time-sync measurement; payload in InboxEvent::time
+    EXTERNAL_TIME_RESPONSE,  // Out-of-band (e.g. UDP) time-sync measurement applied directly to filter
+    PLAYER_STREAM,           // Player stream lifecycle; code = PlayerStreamCallbackType
     CONTROLLER_CLEARED,  // Controller state cleared on disconnect; no payload
     METADATA_CLEARED,    // Metadata cleared on disconnect; no payload
     COLOR_CLEARED,       // Color state cleared on disconnect; no payload

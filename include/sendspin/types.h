@@ -47,6 +47,8 @@ enum class SendspinGoodbyeReason : uint8_t {
 struct ServerInformationObject {
     std::string server_id{};
     std::string name{};
+    /// Optional dedicated UDP 4-timestamp clock sync port advertised by the server.
+    std::optional<uint16_t> udp_sync_port{};
 };
 
 /// @brief Overall group playback state
@@ -69,5 +71,11 @@ enum class MemoryLocation : uint8_t {
     PREFER_EXTERNAL,  // Prefer SPIRAM, fall back to internal RAM
     PREFER_INTERNAL,  // Prefer internal RAM, fall back to SPIRAM
 };
+
+/// @brief Returns the library's raw monotonic clock in microseconds
+/// (Linux CLOCK_MONOTONIC_RAW, macOS CLOCK_UPTIME_RAW, ESP-IDF esp_timer_get_time).
+/// Platform audio adapters (ALSA, PortAudio, virtual DAC) MUST use this clock domain when
+/// stamping PlayoutObservation timestamps so they match SyncTask and UdpTimeSyncClient.
+int64_t monotonic_time_us();
 
 }  // namespace sendspin

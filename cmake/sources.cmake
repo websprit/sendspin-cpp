@@ -14,6 +14,7 @@ function(sendspin_get_sources BASE_DIR)
         # Time synchronization
         ${BASE_DIR}/src/time_filter.cpp
         ${BASE_DIR}/src/time_burst.cpp
+        ${BASE_DIR}/src/udp_time_sync.cpp
 
         # Connection base class
         ${BASE_DIR}/src/connection.cpp
@@ -33,6 +34,7 @@ function(sendspin_get_sources BASE_DIR)
     # Per-role source sets — conditionally compiled based on SENDSPIN_ENABLE_* options
     set(SENDSPIN_PLAYER_SOURCES
         ${BASE_DIR}/src/audio_drift_controller.cpp
+        ${BASE_DIR}/src/output_audio_processor.cpp
         ${BASE_DIR}/src/windowed_sinc_resampler.cpp
         ${BASE_DIR}/src/player_role.cpp
         ${BASE_DIR}/src/audio_ring_buffer.cpp

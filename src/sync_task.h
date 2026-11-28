@@ -24,6 +24,7 @@
 #include "decoder.h"
 #include "platform/event_flags.h"
 #include "platform/shadow_slot.h"
+#include "sendspin/output_audio_processor.h"
 #include "sendspin/player_role.h"
 #include "transfer_buffer.h"
 #include "windowed_sinc_resampler.h"
@@ -64,6 +65,7 @@ enum class DecodeResult : uint8_t {
 struct SyncContext {
     // Struct fields
     AudioStreamInfo current_stream_info;  // Contains uint32_t and smaller members
+    OutputGainRamp gain_ramp;             // Software perceptual loudness + ducking ramp
 
     // Pointer fields
     std::unique_ptr<TransferBuffer> decode_buffer;  // Reusable decode + output buffer; reserves one

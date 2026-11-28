@@ -94,6 +94,8 @@ struct PlayerRole::Impl {
     void update_volume(uint8_t volume);
     void update_muted(bool muted);
     void update_static_delay(uint16_t delay_ms);
+    void set_channel_role(ChannelRole role);
+    void set_ducking(bool active, float attenuation_db);
 
     // ========================================
     // Helpers
@@ -106,6 +108,8 @@ struct PlayerRole::Impl {
     void load_static_delay();
     void persist_static_delay() const;
     uint16_t get_effective_static_delay_ms() const;
+    ChannelRole get_channel_role() const;
+    float compute_target_output_gain() const;
 
     // ========================================
     // Fields
@@ -129,18 +133,21 @@ struct PlayerRole::Impl {
     // teardown is detected when control returns: the STREAM_START tail must not re-arm the
     // sync task for a stream cleanup() just ended. Main-thread only.
     uint32_t cleanup_generation{0};
+    std::atomic<float> ducking_attenuation_db{-15.0f};
 
     // 16-bit fields
     std::atomic<uint16_t> static_delay_ms{0};
 
     // 8-bit fields
     bool high_performance_requested_for_playback{false};
-    bool muted{false};
+    std::atomic<bool> muted{false};
     // True between the drained STREAM_START and STREAM_END callbacks (main-thread only); keeps
     // on_stream_end() from firing without a matching on_stream_start()
     bool stream_active{false};
     std::atomic<bool> static_delay_adjustable{false};
-    uint8_t volume{0};
+    std::atomic<bool> ducking_active{false};
+    std::atomic<uint8_t> channel_role{static_cast<uint8_t>(ChannelRole::STEREO)};
+    std::atomic<uint8_t> volume{0};
 };
 
 }  // namespace sendspin

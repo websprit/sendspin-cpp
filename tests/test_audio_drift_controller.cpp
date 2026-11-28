@@ -13,8 +13,10 @@
 // limitations under the License.
 
 #include "audio_drift_controller.h"
+#include "sendspin/config.h"
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
 
 namespace sendspin {
@@ -91,6 +93,40 @@ TEST(AudioDriftController, TwoOppositeHardwareClocksStayWithinSubMillisecondAfte
 
     EXPECT_LT(std::abs(fast_device_error - slow_device_error), 500.0)
         << "fast=" << fast_device_error << " slow=" << slow_device_error;
+}
+
+TEST(AudioDriftController, StereoPairProfileBoundsPeakTransientSkewBelowHalfMillisecond) {
+    const auto profile = AdaptiveAudioClockConfig::stereo_pair_profile();
+    AudioDriftControllerConfig fast_cfg;
+    fast_cfg.proportional_gain = profile.proportional_gain;
+    fast_cfg.integral_gain = profile.integral_gain;
+    fast_cfg.deadband_us = profile.deadband_us;
+    fast_cfg.maximum_correction_ppm = profile.maximum_correction_ppm;
+    fast_cfg.maximum_step_ppm = profile.maximum_step_ppm;
+
+    AudioDriftController fast_ctrl(fast_cfg);
+    AudioDriftController slow_ctrl(fast_cfg);
+
+    constexpr int64_t step_us = 250000;
+    double fast_err_us = 0.0;
+    double slow_err_us = 0.0;
+    double fast_ppm = fast_ctrl.update(0, 0);
+    double slow_ppm = slow_ctrl.update(0, 0);
+    double peak_pair_skew_us = 0.0;
+
+    for (int64_t now_us = step_us; now_us <= 60'000'000; now_us += step_us) {
+        const double dt_s = static_cast<double>(step_us) / 1'000'000.0;
+        fast_err_us += (35.0 + fast_ppm) * dt_s;
+        slow_err_us += (-35.0 + slow_ppm) * dt_s;
+        fast_ppm = fast_ctrl.update(static_cast<int64_t>(fast_err_us), now_us);
+        slow_ppm = slow_ctrl.update(static_cast<int64_t>(slow_err_us), now_us);
+        peak_pair_skew_us = std::max(peak_pair_skew_us, std::abs(fast_err_us - slow_err_us));
+    }
+
+    EXPECT_LT(peak_pair_skew_us, 350.0)
+        << "peak transient stereo-pair skew exceeded 350 us: " << peak_pair_skew_us;
+    EXPECT_LT(std::abs(fast_err_us - slow_err_us), 150.0)
+        << "steady-state skew after 60s exceeded 150 us";
 }
 
 // NOLINTEND(readability-magic-numbers)

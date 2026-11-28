@@ -5,14 +5,11 @@
 
 #include "sendspin/player_role.h"
 
-#include <chrono>
 #include <atomic>
 #include <cstdint>
 
 inline int64_t sendspin_example_monotonic_us() {
-    return std::chrono::duration_cast<std::chrono::microseconds>(
-               std::chrono::steady_clock::now().time_since_epoch())
-        .count();
+    return sendspin::monotonic_time_us();
 }
 
 class SendspinExamplePlayoutObserver {

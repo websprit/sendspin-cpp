@@ -136,6 +136,11 @@ static bool process_player_stream_object(const JsonObject player_object,
         player_obj->codec_header = player_object["codec_header"].as<std::string>();
     }
 
+    if (auto role =
+            read_enum_field(player_object["channel_role"], "channel_role", channel_role_from_string)) {
+        player_obj->channel_role = role;
+    }
+
     // For FLAC, codec_header is required
     if (player_obj->codec.has_value() && player_obj->codec.value() == SendspinCodecFormat::FLAC &&
         !player_obj->codec_header.has_value()) {
@@ -210,6 +215,11 @@ static bool process_server_player_command_object(const JsonObject player_object,
 
     if (auto v = read_uint_field<uint16_t>(player_object["static_delay_ms"], "static_delay_ms")) {
         player_cmd->static_delay_ms = v;
+    }
+
+    if (auto role =
+            read_enum_field(player_object["channel_role"], "channel_role", channel_role_from_string)) {
+        player_cmd->channel_role = role;
     }
 
     return true;
@@ -404,6 +414,8 @@ bool process_server_hello_message(JsonObject root, ServerHelloMessage* hello_msg
     if (hello_msg != nullptr) {
         hello_msg->server.server_id = root["payload"]["server_id"].as<std::string>();
         hello_msg->server.name = root["payload"]["name"].as<std::string>();
+        hello_msg->server.udp_sync_port =
+            read_uint_field<uint16_t>(root["payload"]["udp_sync_port"], "udp_sync_port", 1U, 65535U);
         auto version = read_uint_field<uint16_t>(root["payload"]["version"], "version");
         if (!version.has_value()) {
             SS_LOGE(TAG, "Invalid version in server/hello message");

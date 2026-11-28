@@ -370,6 +370,15 @@ public:
     /// @param state The new client state to publish
     void update_state(SendspinClientState state);
 
+    /// @brief Injects a time measurement from an out-of-band sync channel (e.g., UdpTimeSyncClient)
+    /// into the active connection's Kalman time filter. Thread-safe.
+    /// @param offset_us Computed server-client clock offset in microseconds.
+    /// @param max_error_us Half round-trip uncertainty bound in microseconds.
+    /// @param client_timestamp_us Client monotonic receive timestamp (T4) in microseconds.
+    /// @return true if enqueued to an active connection, false if no connection is active.
+    bool apply_external_time_measurement(int64_t offset_us, int64_t max_error_us,
+                                         int64_t client_timestamp_us);
+
     // ========================================
     // Listener and provider setters
     // ========================================

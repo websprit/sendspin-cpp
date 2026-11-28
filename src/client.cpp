@@ -22,6 +22,7 @@
 #include "platform/logging.h"
 #include "platform/memory.h"
 #include "platform/network_info.h"
+#include "platform/time.h"
 #ifdef SENDSPIN_ENABLE_ARTWORK
 #include "artwork_role_impl.h"
 #endif
@@ -230,6 +231,20 @@ void SendspinClient::loop() {
                             this->time_burst_->on_time_response(current, event.time.offset,
                                                                 event.time.max_error,
                                                                 event.time.timestamp);
+                        }
+                        break;
+                    }
+                    case InboxEventType::EXTERNAL_TIME_RESPONSE: {
+                        auto* current = this->connection_manager_->current();
+                        if (current != nullptr &&
+                            current->get_instance_id() == event.time.source_id &&
+                            current->get_time_filter() != nullptr && event.time.max_error > 0) {
+                            current->get_time_filter()->update(
+                                event.time.offset, event.time.max_error, event.time.timestamp);
+                            if (this->listener_) {
+                                this->listener_->on_time_sync_updated(
+                                    static_cast<float>(current->get_time_filter()->get_error()));
+                            }
                         }
                         break;
                     }
@@ -498,6 +513,20 @@ std::optional<ServerInformationObject> SendspinClient::get_server_information() 
 void SendspinClient::update_state(SendspinClientState state) {
     this->state_ = state;
     this->publish_client_state(this->connection_manager_->current());
+}
+
+bool SendspinClient::apply_external_time_measurement(int64_t offset_us, int64_t max_error_us,
+                                                     int64_t client_timestamp_us) {
+    auto conn = this->connection_manager_->current_shared();
+    if (conn == nullptr) {
+        return false;
+    }
+    const int64_t clamped_error_us = max_error_us > 0 ? max_error_us : 1;
+    InboxEvent event{};
+    event.type = InboxEventType::EXTERNAL_TIME_RESPONSE;
+    event.time = TimeResponsePayload{offset_us, clamped_error_us, client_timestamp_us,
+                                     conn->get_instance_id()};
+    return this->event_state_->inbox.push_event(event);
 }
 
 // ============================================================================
@@ -1005,6 +1034,10 @@ void SendspinClient::persist_last_played_server(const std::string& server_id) {
 
 void SendspinClient::on_handshake_complete(SendspinConnection* conn) {
     this->publish_client_state(conn);
+}
+
+int64_t monotonic_time_us() {
+    return platform_time_us();
 }
 
 }  // namespace sendspin

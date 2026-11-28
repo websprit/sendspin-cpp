@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include "sendspin/output_audio_processor.h"
 #include "sendspin/types.h"
 
 #include <cstddef>
@@ -133,6 +134,29 @@ struct AdaptiveAudioClockConfig {
 
     /// @brief Maximum correction change at each 250 ms controller update, in ppm.
     double maximum_step_ppm{10.0};
+
+    /// @brief Proportional gain in ppm per second of endpoint error (<= 0 uses library default 2000).
+    double proportional_gain{0.0};
+
+    /// @brief Integral gain in ppm per second^2 of endpoint error (<= 0 uses library default 1000).
+    double integral_gain{0.0};
+
+    /// @brief Error deadband in microseconds (< 0 uses library default 100 us).
+    int64_t deadband_us{-1};
+
+    /// @brief Critically damped fast-lock PI profile (omega_n = 0.10 rad/s, zeta = 0.90) tailored
+    /// for stereo-pair / multi-room RK3308 speakers with +/-30..50 ppm crystal offsets. Keeps
+    /// transient overshoot and steady-state skew well below +/-0.5 ms without audible pitch wobble.
+    static AdaptiveAudioClockConfig stereo_pair_profile() {
+        AdaptiveAudioClockConfig cfg;
+        cfg.enabled = true;
+        cfg.maximum_correction_ppm = 500.0;
+        cfg.maximum_step_ppm = 10.0;
+        cfg.proportional_gain = 180000.0;
+        cfg.integral_gain = 10000.0;
+        cfg.deadband_us = 50;
+        return cfg;
+    }
 };
 
 /// @brief Configuration for the player role
@@ -156,6 +180,21 @@ struct PlayerRoleConfig {
     /// controller, and a fixed-point polyphase windowed-sinc resampler. Hard synchronization is
     /// still used for discontinuities larger than the normal hard-sync threshold.
     AdaptiveAudioClockConfig adaptive_clock{};
+
+    /// @brief Initial channel routing role applied after decode and before ASRC.
+    ChannelRole initial_channel_role{ChannelRole::STEREO};
+
+    /// @brief Enables software perceptual loudness curve ((volume/100)^1.5) and mute ramping
+    /// inside SyncTask. Defaults to false so hardware-volume sinks and bit-exact tests stay
+    /// pass-through unless enabled. Note: explicit PlayerRole::set_ducking() works regardless.
+    bool enable_software_volume{false};
+
+    /// @brief Linear ramp duration (ms) for volume, mute, and voice-assistant ducking transitions.
+    uint16_t gain_ramp_ms{OutputGainRamp::DEFAULT_RAMP_MS};
+
+    /// @brief When true, advertises "set_channel_role" in player supported_commands during hello
+    /// and state reporting. Incoming set_channel_role commands are always honored regardless.
+    bool advertise_channel_role_command{false};
 
     bool psram_stack{false};  ///< Allocate sync task stack in PSRAM (ESP-IDF only)
 

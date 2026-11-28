@@ -72,7 +72,8 @@ PlayerRole::Impl::Impl(PlayerRoleConfig config, SendspinClient* client,
       client(client),
       event_state(std::make_unique<EventState>()),
       persistence(persistence),
-      sync_task(std::make_unique<SyncTask>()) {}
+      sync_task(std::make_unique<SyncTask>()),
+      channel_role(static_cast<uint8_t>(this->config.initial_channel_role)) {}
 
 PlayerRole::Impl::~Impl() {
     // Stop the sync task thread first, before destroying other members.
@@ -131,6 +132,14 @@ void PlayerRole::set_static_delay_adjustable(bool adjustable) {
     this->impl_->client->publish_state();
 }
 
+void PlayerRole::set_channel_role(ChannelRole role) {
+    this->impl_->set_channel_role(role);
+}
+
+void PlayerRole::set_ducking(bool active, float attenuation_db) {
+    this->impl_->set_ducking(active, attenuation_db);
+}
+
 const ServerPlayerStreamObject& PlayerRole::get_current_stream_params() const {
     return this->impl_->current_stream_params;
 }
@@ -140,7 +149,7 @@ int32_t PlayerRole::get_fixed_delay_us() const {
 }
 
 bool PlayerRole::get_muted() const {
-    return this->impl_->muted;
+    return this->impl_->muted.load(std::memory_order_relaxed);
 }
 
 uint16_t PlayerRole::get_static_delay_ms() const {
@@ -148,7 +157,19 @@ uint16_t PlayerRole::get_static_delay_ms() const {
 }
 
 uint8_t PlayerRole::get_volume() const {
-    return this->impl_->volume;
+    return this->impl_->volume.load(std::memory_order_relaxed);
+}
+
+ChannelRole PlayerRole::get_channel_role() const {
+    return this->impl_->get_channel_role();
+}
+
+bool PlayerRole::is_ducking() const {
+    return this->impl_->ducking_active.load(std::memory_order_relaxed);
+}
+
+float PlayerRole::get_ducking_attenuation_db() const {
+    return this->impl_->ducking_attenuation_db.load(std::memory_order_relaxed);
 }
 
 // ============================================================================
@@ -156,12 +177,12 @@ uint8_t PlayerRole::get_volume() const {
 // ============================================================================
 
 void PlayerRole::Impl::update_volume(uint8_t volume) {
-    this->volume = volume;
+    this->volume.store(volume, std::memory_order_relaxed);
     this->client->publish_state();
 }
 
 void PlayerRole::Impl::update_muted(bool muted) {
-    this->muted = muted;
+    this->muted.store(muted, std::memory_order_relaxed);
     this->client->publish_state();
 }
 
@@ -172,6 +193,31 @@ void PlayerRole::Impl::update_static_delay(uint16_t delay_ms) {
     this->static_delay_ms.store(delay_ms, std::memory_order_relaxed);
     this->persist_static_delay();
     this->client->publish_state();
+}
+
+void PlayerRole::Impl::set_channel_role(ChannelRole role) {
+    this->channel_role.store(static_cast<uint8_t>(role), std::memory_order_relaxed);
+}
+
+void PlayerRole::Impl::set_ducking(bool active, float attenuation_db) {
+    if (attenuation_db > 0.0f) {
+        attenuation_db = 0.0f;
+    }
+    this->ducking_attenuation_db.store(attenuation_db, std::memory_order_relaxed);
+    this->ducking_active.store(active, std::memory_order_release);
+}
+
+ChannelRole PlayerRole::Impl::get_channel_role() const {
+    return static_cast<ChannelRole>(this->channel_role.load(std::memory_order_relaxed));
+}
+
+float PlayerRole::Impl::compute_target_output_gain() const {
+    const uint8_t vol = this->volume.load(std::memory_order_relaxed);
+    const bool is_muted = this->muted.load(std::memory_order_relaxed);
+    const bool is_ducked = this->ducking_active.load(std::memory_order_acquire);
+    const float duck_db = this->ducking_attenuation_db.load(std::memory_order_relaxed);
+    return compute_output_target_gain(this->config.enable_software_volume, vol, is_muted, is_ducked,
+                                      duck_db);
 }
 
 // ============================================================================
@@ -219,6 +265,9 @@ void PlayerRole::Impl::build_hello_fields(ClientHelloMessage& msg) {
                            AUDIO_BUFFER_ADVERTISE_DENOMINATOR,
         .supported_commands = {SendspinPlayerCommand::VOLUME, SendspinPlayerCommand::MUTE},
     };
+    if (this->config.advertise_channel_role_command) {
+        player_support.supported_commands.push_back(SendspinPlayerCommand::SET_CHANNEL_ROLE);
+    }
     msg.player_v1_support = player_support;
 }
 
@@ -229,14 +278,17 @@ void PlayerRole::Impl::build_state_fields(ClientStateMessage& msg) const {
 
     ClientPlayerStateObject player_state{};
     player_state.state = msg.state;
-    player_state.volume = this->volume;
-    player_state.muted = this->muted;
+    player_state.volume = this->volume.load(std::memory_order_relaxed);
+    player_state.muted = this->muted.load(std::memory_order_relaxed);
     bool adjustable = this->static_delay_adjustable.load(std::memory_order_relaxed);
     player_state.static_delay_ms =
         adjustable ? this->static_delay_ms.load(std::memory_order_relaxed) : 0;
     player_state.supported_commands = {SendspinPlayerCommand::VOLUME, SendspinPlayerCommand::MUTE};
     if (adjustable) {
         player_state.supported_commands.push_back(SendspinPlayerCommand::SET_STATIC_DELAY);
+    }
+    if (this->config.advertise_channel_role_command) {
+        player_state.supported_commands.push_back(SendspinPlayerCommand::SET_CHANNEL_ROLE);
     }
     msg.player = player_state;
 }
@@ -372,6 +424,9 @@ void PlayerRole::Impl::handle_server_command(const ServerCommandMessage& cmd) co
             if (dp.static_delay_ms.has_value()) {
                 cp.static_delay_ms = dp.static_delay_ms;
             }
+            if (dp.channel_role.has_value()) {
+                cp.channel_role = dp.channel_role;
+            }
         },
         cmd);
 }
@@ -414,6 +469,13 @@ void PlayerRole::Impl::drain_events() {
                 if (this->listener) {
                     this->listener->on_static_delay_changed(
                         this->static_delay_ms.load(std::memory_order_relaxed));
+                }
+            }
+
+            if (player_cmd.channel_role.has_value()) {
+                this->set_channel_role(player_cmd.channel_role.value());
+                if (this->listener) {
+                    this->listener->on_channel_role_changed(player_cmd.channel_role.value());
                 }
             }
         }
@@ -467,6 +529,14 @@ void PlayerRole::Impl::drain_events() {
                     ServerPlayerStreamObject stream_params;
                     if (this->event_state->stream_params_slot.take(stream_params)) {
                         this->current_stream_params = std::move(stream_params);
+                        if (this->current_stream_params.channel_role.has_value()) {
+                            this->set_channel_role(
+                                this->current_stream_params.channel_role.value());
+                            if (this->listener) {
+                                this->listener->on_channel_role_changed(
+                                    this->current_stream_params.channel_role.value());
+                            }
+                        }
                     }
                     // Mark the stream active before invoking the listener. on_stream_start() may
                     // re-enter teardown, and the STREAM_END that cleanup() enqueues fires

@@ -103,12 +103,25 @@ else()
     project(sendspin VERSION 0.1.0 LANGUAGES CXX)
 
     # Role selection options
+    option(SENDSPIN_MINIMAL_PLAYER_PROFILE
+           "Build minimal embedded speaker profile (player role only; disables controller/metadata/color/artwork/visualizer)"
+           OFF)
     option(SENDSPIN_ENABLE_PLAYER "Enable player role (audio decoding)" ON)
     option(SENDSPIN_ENABLE_CONTROLLER "Enable controller role" ON)
     option(SENDSPIN_ENABLE_METADATA "Enable metadata role" ON)
     option(SENDSPIN_ENABLE_COLOR "Enable color role" ON)
     option(SENDSPIN_ENABLE_ARTWORK "Enable artwork role" ON)
     option(SENDSPIN_ENABLE_VISUALIZER "Enable visualizer role" ON)
+
+    if(SENDSPIN_MINIMAL_PLAYER_PROFILE)
+        set(SENDSPIN_ENABLE_PLAYER ON CACHE BOOL "" FORCE)
+        set(SENDSPIN_ENABLE_CONTROLLER OFF CACHE BOOL "" FORCE)
+        set(SENDSPIN_ENABLE_METADATA OFF CACHE BOOL "" FORCE)
+        set(SENDSPIN_ENABLE_COLOR OFF CACHE BOOL "" FORCE)
+        set(SENDSPIN_ENABLE_ARTWORK OFF CACHE BOOL "" FORCE)
+        set(SENDSPIN_ENABLE_VISUALIZER OFF CACHE BOOL "" FORCE)
+        message(STATUS "SENDSPIN_MINIMAL_PLAYER_PROFILE=ON: building player-only speaker library")
+    endif()
 
     include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/host.cmake)
 
@@ -190,6 +203,13 @@ else()
     sendspin_configure_host(sendspin ${CMAKE_CURRENT_SOURCE_DIR})
 
     # Examples
+    option(SENDSPIN_BUILD_SPEAKER_DAEMON
+           "Build lightweight speaker daemon/E2E runner (player-only compatible, no TUI deps)"
+           ${_sendspin_is_top_level})
+    if(SENDSPIN_BUILD_SPEAKER_DAEMON AND SENDSPIN_ENABLE_PLAYER)
+        add_subdirectory(examples/speaker_daemon)
+    endif()
+
     if(BUILD_EXAMPLES)
         add_subdirectory(examples/basic_client)
         add_subdirectory(examples/tui_client)

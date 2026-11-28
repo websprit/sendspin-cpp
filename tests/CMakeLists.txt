@@ -25,8 +25,10 @@ add_executable(sendspin_tests
     test_windowed_sinc_resampler.cpp
     test_connection_lifecycle.cpp
     test_time_filter.cpp
+    test_udp_time_sync.cpp
     test_protocol.cpp
     test_player_role.cpp
+    test_output_audio_processor.cpp
     test_playout_observation.cpp
     test_network_info.cpp
     test_spsc_ring_buffer.cpp

@@ -1,0 +1,236 @@
+// Copyright 2026 Sendspin Contributors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include "audio_utils.h"
+#include "player_role_impl.h"
+#include "protocol_messages.h"
+#include "sendspin/client.h"
+#include "sendspin/output_audio_processor.h"
+#include <ArduinoJson.h>
+#include <gtest/gtest.h>
+
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <vector>
+
+using namespace sendspin;
+
+namespace {
+
+int16_t read_s16_le(const uint8_t* p) {
+    return static_cast<int16_t>(static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8));
+}
+
+int32_t read_s32_le(const uint8_t* p) {
+    return static_cast<int32_t>(static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+                                (static_cast<uint32_t>(p[2]) << 16) |
+                                (static_cast<uint32_t>(p[3]) << 24));
+}
+
+}  // namespace
+
+TEST(ChannelRoleRoutingTest, Routes16BitStereoLeftRightAndMono) {
+    // 2 stereo frames: frame0 = (10000, -4000), frame1 = (32767, 32767)
+    const std::array<int16_t, 4> source = {10000, -4000, 32767, 32767};
+    auto make_bytes = [&]() {
+        std::vector<uint8_t> buf(source.size() * 2);
+        for (size_t i = 0; i < source.size(); ++i) {
+            buf[i * 2] = static_cast<uint8_t>(source[i] & 0xFF);
+            buf[i * 2 + 1] = static_cast<uint8_t>((source[i] >> 8) & 0xFF);
+        }
+        return buf;
+    };
+
+    // STEREO: bit-exact unchanged.
+    {
+        auto buf = make_bytes();
+        apply_channel_role_in_place(buf.data(), 2, 2, 2, ChannelRole::STEREO);
+        EXPECT_EQ(read_s16_le(&buf[0]), 10000);
+        EXPECT_EQ(read_s16_le(&buf[2]), -4000);
+    }
+
+    // LEFT: left channel duplicated to both channels.
+    {
+        auto buf = make_bytes();
+        apply_channel_role_in_place(buf.data(), 2, 2, 2, ChannelRole::LEFT);
+        EXPECT_EQ(read_s16_le(&buf[0]), 10000);
+        EXPECT_EQ(read_s16_le(&buf[2]), 10000);
+        EXPECT_EQ(read_s16_le(&buf[4]), 32767);
+        EXPECT_EQ(read_s16_le(&buf[6]), 32767);
+    }
+
+    // RIGHT: right channel duplicated to both channels.
+    {
+        auto buf = make_bytes();
+        apply_channel_role_in_place(buf.data(), 2, 2, 2, ChannelRole::RIGHT);
+        EXPECT_EQ(read_s16_le(&buf[0]), -4000);
+        EXPECT_EQ(read_s16_le(&buf[2]), -4000);
+        EXPECT_EQ(read_s16_le(&buf[4]), 32767);
+        EXPECT_EQ(read_s16_le(&buf[6]), 32767);
+    }
+
+    // MONO: (L + R) / 2 without 16-bit/32-bit overflow.
+    {
+        auto buf = make_bytes();
+        apply_channel_role_in_place(buf.data(), 2, 2, 2, ChannelRole::MONO);
+        EXPECT_EQ(read_s16_le(&buf[0]), 3000);
+        EXPECT_EQ(read_s16_le(&buf[2]), 3000);
+        EXPECT_EQ(read_s16_le(&buf[4]), 32767);
+        EXPECT_EQ(read_s16_le(&buf[6]), 32767);
+    }
+}
+
+TEST(ChannelRoleRoutingTest, Routes32BitRkStudioPcmWithoutOverflow) {
+    // 1 stereo frame at 32-bit max positive values to prove int64 averaging does not overflow.
+    const int32_t max_i32 = std::numeric_limits<int32_t>::max();
+    std::vector<uint8_t> buf(8, 0);
+    pack_q31_as_audio_sample(max_i32, &buf[0], 4);
+    pack_q31_as_audio_sample(max_i32, &buf[4], 4);
+
+    apply_channel_role_in_place(buf.data(), 1, 2, 4, ChannelRole::MONO);
+    EXPECT_EQ(read_s32_le(&buf[0]), max_i32);
+    EXPECT_EQ(read_s32_le(&buf[4]), max_i32);
+}
+
+TEST(OutputGainRampTest, PerceptualVolumeCurveAndDuckingMath) {
+    EXPECT_FLOAT_EQ(volume_to_amplitude(0), 0.0f);
+    EXPECT_FLOAT_EQ(volume_to_amplitude(100), 1.0f);
+    EXPECT_NEAR(volume_to_amplitude(50), std::pow(0.5f, 1.5f), 1e-5f);
+    EXPECT_NEAR(db_to_linear_attenuation(-15.0f), std::pow(10.0f, -15.0f / 20.0f), 1e-5f);
+    // Positive dB is clamped to unity to prevent clipping.
+    EXPECT_FLOAT_EQ(db_to_linear_attenuation(+6.0f), 1.0f);
+
+    // Default (software volume disabled, ducking off) -> unity pass-through.
+    EXPECT_FLOAT_EQ(compute_output_target_gain(false, 0, true, false, -15.0f), 1.0f);
+    // Ducking still applies even when volume is controlled by hardware mixer.
+    EXPECT_NEAR(compute_output_target_gain(false, 0, false, true, -15.0f),
+                db_to_linear_attenuation(-15.0f), 1e-5f);
+    // Software volume enabled + mute -> zero gain.
+    EXPECT_FLOAT_EQ(compute_output_target_gain(true, 80, true, false, -15.0f), 0.0f);
+}
+
+TEST(OutputGainRampTest, Smooth10msRampDownForDuckingAndRecoveryWithoutClicks) {
+    OutputGainRamp ramp;
+    ramp.configure(48000, 10);  // 480 frames for 10 ms at 48 kHz
+    ASSERT_EQ(ramp.ramp_frames(), 480U);
+    ramp.reset(1.0f);
+
+    // 20 ms chunk (960 frames) of constant full-scale-ish DC (+20000) in 16-bit stereo.
+    const size_t frames = 960;
+    std::vector<uint8_t> pcm(frames * 4);
+    auto fill_constant = [&](int16_t val) {
+        for (size_t i = 0; i < frames * 2; ++i) {
+            pcm[i * 2] = static_cast<uint8_t>(val & 0xFF);
+            pcm[i * 2 + 1] = static_cast<uint8_t>((val >> 8) & 0xFF);
+        }
+    };
+
+    fill_constant(20000);
+    const float duck_gain = db_to_linear_attenuation(-15.0f);
+    ramp.process_in_place(pcm.data(), frames, 2, 2, duck_gain);
+
+    // Verify monotonic smooth ramp during first 480 frames (max adjacent step small -> no click).
+    int16_t prev = 20000;
+    int max_step = 0;
+    for (size_t f = 0; f < 480; ++f) {
+        int16_t sample_l = read_s16_le(&pcm[f * 4]);
+        EXPECT_LE(sample_l, prev);
+        max_step = std::max(max_step, static_cast<int>(prev - sample_l));
+        prev = sample_l;
+    }
+    EXPECT_LT(max_step, 80) << "Gain ramp jumped abruptly between adjacent samples";
+
+    // After 480 frames (10 ms), steady-state attenuated amplitude matches -15 dB.
+    const int16_t steady_sample = read_s16_le(&pcm[600 * 4]);
+    const int16_t expected_ducked = static_cast<int16_t>(std::lround(20000.0 * duck_gain));
+    EXPECT_NEAR(steady_sample, expected_ducked, 2);
+    EXPECT_NEAR(ramp.current_gain(), duck_gain, 1e-5f);
+
+    // Ramp back up to 1.0 when ducking ends.
+    fill_constant(20000);
+    ramp.process_in_place(pcm.data(), frames, 2, 2, 1.0f);
+    EXPECT_NEAR(ramp.current_gain(), 1.0f, 1e-5f);
+    EXPECT_EQ(read_s16_le(&pcm[700 * 4]), 20000);
+}
+
+TEST(ChannelRoleProtocolTest, ParsesChannelRoleInStreamStartAndServerCommand) {
+    // 1. stream/start with optional channel_role
+    {
+        JsonDocument doc;
+        ASSERT_FALSE(deserializeJson(doc, R"({
+            "type": "stream/start",
+            "payload": {
+                "player": {
+                    "codec": "opus",
+                    "sample_rate": 48000,
+                    "channels": 2,
+                    "bit_depth": 16,
+                    "channel_role": "left"
+                }
+            }
+        })"));
+        StreamStartMessage msg;
+        ASSERT_TRUE(process_stream_start_message(doc.as<JsonObject>(), &msg));
+        ASSERT_TRUE(msg.player.has_value());
+        ASSERT_TRUE(msg.player->channel_role.has_value());
+        EXPECT_EQ(*msg.player->channel_role, ChannelRole::LEFT);
+    }
+
+    // 2. server/command with set_channel_role
+    {
+        JsonDocument doc;
+        ASSERT_FALSE(deserializeJson(doc, R"({
+            "type": "server/command",
+            "payload": {
+                "player": {
+                    "command": "set_channel_role",
+                    "channel_role": "right"
+                }
+            }
+        })"));
+        ServerCommandMessage cmd;
+        ASSERT_TRUE(process_server_command_message(doc.as<JsonObject>(), &cmd));
+        ASSERT_TRUE(cmd.player.has_value());
+        EXPECT_EQ(cmd.player->command, SendspinPlayerCommand::SET_CHANNEL_ROLE);
+        ASSERT_TRUE(cmd.player->channel_role.has_value());
+        EXPECT_EQ(*cmd.player->channel_role, ChannelRole::RIGHT);
+    }
+}
+
+TEST(PlayerRoleDuckingAndChannelRoleTest, ThreadSafeSettersAndCommandAdvertising) {
+    SendspinClientConfig client_cfg;
+    client_cfg.client_id = "rk3308-left";
+    client_cfg.name = "Living Left";
+    SendspinClient client(client_cfg);
+
+    PlayerRoleConfig player_cfg;
+    player_cfg.audio_formats = {{SendspinCodecFormat::OPUS, 2, 48000, 16}};
+    player_cfg.initial_channel_role = ChannelRole::LEFT;
+    player_cfg.enable_software_volume = true;
+    player_cfg.advertise_channel_role_command = true;
+    auto& player = client.add_player(player_cfg);
+
+    EXPECT_EQ(player.get_channel_role(), ChannelRole::LEFT);
+    player.set_channel_role(ChannelRole::MONO);
+    EXPECT_EQ(player.get_channel_role(), ChannelRole::MONO);
+
+    EXPECT_FALSE(player.is_ducking());
+    player.set_ducking(true, -18.0f);
+    EXPECT_TRUE(player.is_ducking());
+    EXPECT_FLOAT_EQ(player.get_ducking_attenuation_db(), -18.0f);
+    player.set_ducking(false);
+    EXPECT_FALSE(player.is_ducking());
+}

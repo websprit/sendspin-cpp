@@ -1,0 +1,1051 @@
+// Copyright 2026 Sendspin Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// @file main.cpp
+/// @brief Lightweight synchronized speaker daemon & Mac/Linux E2E verification runner.
+///
+/// Connects to a Sendspin server (e.g. sendspin-go), automatically discovers and starts the
+/// out-of-band 40-byte UDP 4-timestamp sync channel advertised in server/hello, supports
+/// dynamic channel_role routing (stereo/left/right/mono), perceptual software loudness + ducking,
+/// and provides both a live PortAudio sink and a precision crystal-paced virtual DAC sink
+/// (768-frame period x 4 = 64 ms matching RK3308 RKStudio) for sub-millisecond multi-process
+/// synchronization measurement.
+
+#include "sendspin/client.h"
+#include "sendspin/output_audio_processor.h"
+#include "sendspin/player_role.h"
+#include "sendspin/udp_time_sync.h"
+#ifdef SENDSPIN_HAS_PORTAUDIO
+#include "playout_observation_utils.h"
+#include "portaudio_sink.h"
+#endif
+
+#include <getopt.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <csignal>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace sendspin;
+
+namespace {
+
+std::atomic<bool> g_running{true};
+
+void signal_handler(int /*sig*/) {
+    g_running.store(false, std::memory_order_release);
+}
+
+struct BurstObservation {
+    int64_t onset_us{0};
+    double freq_l_hz{0.0};
+    double freq_r_hz{0.0};
+    double rms_l{0.0};
+    double rms_r{0.0};
+    int32_t max_lr_diff{0};
+    std::string channel_role{};
+    bool ducking{false};
+    bool ducking_mixed{false};
+};
+
+struct SpeakerOptions {
+    std::string url{};
+    std::string client_id{"sendspin-speaker"};
+    std::string name{"Sendspin Speaker"};
+    uint16_t listen_port{0};
+    ChannelRole initial_channel_role{ChannelRole::STEREO};
+    std::string preferred_codec{"opus"};
+    std::string sink_mode{"virtual"};
+    double clock_drift_ppm{0.0};
+    uint32_t period_frames{768};
+    uint32_t period_count{4};
+    bool enable_udp_sync{true};
+    bool enable_software_volume{false};
+    double duration_sec{0.0};
+    bool has_duck_window{false};
+    double duck_start_sec{0.0};
+    double duck_end_sec{0.0};
+    float duck_db{-15.0f};
+    std::string stats_json_path{};
+    LogLevel log_level{LogLevel::INFO};
+};
+
+void print_usage(const char* prog) {
+    fprintf(stderr,
+            "Usage: %s --url ws://HOST:PORT/sendspin [options]\n"
+            "Options:\n"
+            "  --url URL                    WebSocket server URL to connect to\n"
+            "  --client-id ID               Unique client_id (default: sendspin-speaker)\n"
+            "  --name NAME                  Friendly speaker name\n"
+            "  --listen-port PORT           Local WS listen port (default: 18928)\n"
+            "  --channel-role ROLE          Initial channel role: stereo|left|right|mono\n"
+            "  --codec CODEC                Preferred codec: opus|pcm|flac (default: opus)\n"
+            "  --sink MODE                  Audio output: virtual|portaudio (default: virtual)\n"
+            "  --clock-drift-ppm PPM        Simulated DAC crystal drift in ppm (virtual sink)\n"
+            "  --period-frames N            Virtual DAC period in frames (default: 768 = 16ms@48k)\n"
+            "  --software-volume            Enable (vol/100)^1.5 software volume + 10ms ramp\n"
+            "  --no-udp-sync                Disable out-of-band UDP 4-timestamp sync client\n"
+            "  --duration-sec SEC           Auto-exit after SEC seconds (0 = run until signal)\n"
+            "  --duck-window S:E:DB         Trigger local ducking between S and E sec at DB dB\n"
+            "  --stats-json PATH            Write structured E2E telemetry JSON on exit\n"
+            "  --log-level LEVEL            none|error|warn|info|debug|verbose\n"
+            "  -h, --help                   Show this help\n",
+            prog);
+}
+
+bool parse_log_level(const char* str, LogLevel& out) {
+    if (strcmp(str, "none") == 0) { out = LogLevel::NONE; return true; }
+    if (strcmp(str, "error") == 0) { out = LogLevel::ERROR; return true; }
+    if (strcmp(str, "warn") == 0) { out = LogLevel::WARN; return true; }
+    if (strcmp(str, "info") == 0) { out = LogLevel::INFO; return true; }
+    if (strcmp(str, "debug") == 0) { out = LogLevel::DEBUG; return true; }
+    if (strcmp(str, "verbose") == 0) { out = LogLevel::VERBOSE; return true; }
+    return false;
+}
+
+std::string extract_host_from_ws_url(const std::string& url) {
+    size_t start = url.find("://");
+    start = (start == std::string::npos) ? 0 : start + 3;
+    size_t end = url.find_first_of(":/", start);
+    std::string host = (end == std::string::npos) ? url.substr(start) : url.substr(start, end - start);
+    if (host == "localhost") {
+        return "127.0.0.1";
+    }
+    return host;
+}
+
+int32_t unpack_le_sample_to_i16(const uint8_t* ptr, size_t bytes_per_sample) {
+    if (bytes_per_sample == 2) {
+        return static_cast<int16_t>(static_cast<uint16_t>(ptr[0]) |
+                                    (static_cast<uint16_t>(ptr[1]) << 8));
+    }
+    if (bytes_per_sample == 3) {
+        int32_t v = static_cast<int32_t>(ptr[0]) | (static_cast<int32_t>(ptr[1]) << 8) |
+                    (static_cast<int32_t>(ptr[2]) << 16);
+        if (v & 0x800000) {
+            v |= ~0xFFFFFF;
+        }
+        return v >> 8;
+    }
+    if (bytes_per_sample == 4) {
+        int32_t v = static_cast<int32_t>(ptr[0]) | (static_cast<int32_t>(ptr[1]) << 8) |
+                    (static_cast<int32_t>(ptr[2]) << 16) | (static_cast<int32_t>(ptr[3]) << 24);
+        return v >> 16;
+    }
+    return 0;
+}
+
+/// @brief Precision hardware-paced virtual DAC sink emulating an RK3308 ALSA/RKStudio DMA ring
+/// (768 frames/period x 4 periods = 64 ms @ 48 kHz) with optional simulated crystal ppm drift.
+/// Captures per-burst onset timestamps in sendspin::monotonic_time_us() and per-channel frequency/
+/// RMS telemetry so independent OS processes can verify sub-millisecond phase alignment.
+class VirtualPacedSink {
+public:
+    VirtualPacedSink(PlayerRole& player, double drift_ppm, uint32_t period_frames,
+                     uint32_t period_count)
+        : player_(player),
+          drift_ppm_(drift_ppm),
+          period_frames_(period_frames == 0 ? 768U : period_frames),
+          period_count_(period_count < 2 ? 4U : period_count) {}
+
+    ~VirtualPacedSink() {
+        this->stop();
+    }
+
+    void configure(uint32_t sample_rate, uint8_t channels, uint8_t bit_depth) {
+        this->stop();
+
+        this->sample_rate_ = sample_rate == 0 ? 48000U : sample_rate;
+        this->channels_ = channels == 0 ? 2U : channels;
+        this->bytes_per_sample_ = bit_depth == 0 ? 2U : static_cast<size_t>(bit_depth / 8U);
+        this->bytes_per_frame_ = static_cast<size_t>(this->channels_) * this->bytes_per_sample_;
+        this->ring_capacity_frames_ =
+            static_cast<size_t>(this->period_frames_) * this->period_count_;
+        this->ring_capacity_bytes_ = this->ring_capacity_frames_ * this->bytes_per_frame_;
+        this->generation_ = this->player_.playout_generation();
+
+        {
+            std::lock_guard<std::mutex> lock(this->mu_);
+            this->ring_.assign(this->ring_capacity_bytes_, 0);
+            this->meta_ring_.assign(this->ring_capacity_frames_, 0);
+            this->read_pos_ = 0;
+            this->write_pos_ = 0;
+            this->used_bytes_ = 0;
+            this->started_playout_ = false;
+            this->last_write_ducking_ = this->player_.is_ducking();
+            this->duck_transition_frames_ = 0;
+        }
+
+        this->reset_signal_analyzer();
+        this->stop_flag_.store(false, std::memory_order_release);
+        this->thread_ = std::thread(&VirtualPacedSink::playout_loop, this);
+    }
+
+    void stop() {
+        this->stop_flag_.store(true, std::memory_order_release);
+        this->cv_.notify_all();
+        if (this->thread_.joinable()) {
+            this->thread_.join();
+        }
+    }
+
+    size_t write(const uint8_t* data, size_t len, uint32_t timeout_ms) {
+        if (data == nullptr || len == 0 || this->bytes_per_frame_ == 0) {
+            return 0;
+        }
+
+        std::unique_lock<std::mutex> lock(this->mu_);
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        this->cv_.wait_until(lock, deadline, [this]() {
+            return this->stop_flag_.load(std::memory_order_acquire) ||
+                   (this->ring_capacity_bytes_ - this->used_bytes_) >= this->bytes_per_frame_;
+        });
+
+        if (this->stop_flag_.load(std::memory_order_acquire)) {
+            return 0;
+        }
+
+        const size_t free_bytes = this->ring_capacity_bytes_ - this->used_bytes_;
+        size_t to_write = std::min(len, free_bytes);
+        to_write -= to_write % this->bytes_per_frame_;
+        if (to_write == 0) {
+            return 0;
+        }
+
+        const bool cur_ducking = this->player_.is_ducking();
+        const size_t write_frame_pos = this->write_pos_ / this->bytes_per_frame_;
+        const size_t write_frames = to_write / this->bytes_per_frame_;
+        if (cur_ducking != this->last_write_ducking_) {
+            this->last_write_ducking_ = cur_ducking;
+            // Cover the 10 ms gain ramp plus write-chunk granularity (~30 ms margin).
+            this->duck_transition_frames_ = (this->sample_rate_ * 30U) / 1000U;
+        }
+        const bool in_transition = this->duck_transition_frames_ > 0;
+        if (this->duck_transition_frames_ > write_frames) {
+            this->duck_transition_frames_ -= write_frames;
+        } else {
+            this->duck_transition_frames_ = 0;
+        }
+        const uint8_t meta_byte = static_cast<uint8_t>(
+            (cur_ducking ? 1U : 0U) |
+            ((static_cast<uint8_t>(this->player_.get_channel_role()) & 0x03U) << 1U) |
+            (in_transition ? 0x08U : 0U));
+        const size_t first_meta = std::min(write_frames, this->ring_capacity_frames_ - write_frame_pos);
+        std::memset(this->meta_ring_.data() + write_frame_pos, meta_byte, first_meta);
+        if (write_frames > first_meta) {
+            std::memset(this->meta_ring_.data(), meta_byte, write_frames - first_meta);
+        }
+
+        const size_t first_part = std::min(to_write, this->ring_capacity_bytes_ - this->write_pos_);
+        std::memcpy(this->ring_.data() + this->write_pos_, data, first_part);
+        if (to_write > first_part) {
+            std::memcpy(this->ring_.data(), data + first_part, to_write - first_part);
+        }
+        this->write_pos_ = (this->write_pos_ + to_write) % this->ring_capacity_bytes_;
+        this->used_bytes_ += to_write;
+        this->total_written_frames_.fetch_add(to_write / this->bytes_per_frame_,
+                                              std::memory_order_relaxed);
+        this->started_playout_ = true;
+        this->cv_.notify_all();
+        return to_write;
+    }
+
+    uint64_t total_played_frames() const {
+        return this->total_played_frames_.load(std::memory_order_relaxed);
+    }
+
+    uint64_t total_underruns() const {
+        return this->total_underruns_.load(std::memory_order_relaxed);
+    }
+
+    std::vector<BurstObservation> bursts() const {
+        std::lock_guard<std::mutex> lock(this->stats_mu_);
+        return this->bursts_;
+    }
+
+private:
+    void reset_signal_analyzer() {
+        std::lock_guard<std::mutex> lock(this->stats_mu_);
+        this->quiet_frames_ = 0;
+        this->in_burst_ = false;
+        this->burst_frames_ = 0;
+        this->burst_start_us_ = 0;
+        this->burst_energy_sum_ = 0.0;
+        this->burst_weighted_frame_sum_ = 0.0;
+        this->burst_sum_sq_l_ = 0.0;
+        this->burst_sum_sq_r_ = 0.0;
+        this->burst_eval_frames_ = 0;
+        this->burst_zc_l_ = 0;
+        this->burst_zc_r_ = 0;
+        this->burst_max_lr_diff_ = 0;
+        this->prev_l_ = 0;
+        this->prev_r_ = 0;
+        this->burst_role_snapshot_.clear();
+        this->burst_ducking_snapshot_ = false;
+        this->burst_ducking_mixed_ = false;
+        this->burst_quad_energy_.fill(0.0);
+        this->burst_quad_frames_.fill(0);
+    }
+
+    void analyze_played_block(const uint8_t* pcm, const uint8_t* meta, uint32_t frames,
+                              int64_t finish_us) {
+        if (this->channels_ != 2 || frames == 0) {
+            return;
+        }
+        static constexpr int32_t QUIET_THRESHOLD = 180;
+        static constexpr int32_t TRIGGER_THRESHOLD = 1200;
+        const uint32_t min_quiet_frames = this->sample_rate_ / 10U;        // 100 ms silence arm
+        const uint32_t eval_start = (this->sample_rate_ * 40U) / 1000U;    // steady window start
+        const uint32_t eval_end = (this->sample_rate_ * 200U) / 1000U;     // steady window end
+        const uint32_t quad_start = (this->sample_rate_ * 15U) / 1000U;
+        const uint32_t quad_step = (this->sample_rate_ * 55U) / 1000U;     // 4x55ms = [15..235]ms
+        const uint32_t burst_capture_frames = (this->sample_rate_ * 280U) / 1000U;  // full 250ms + tail
+
+        const double rate_scale = 1.0 + this->drift_ppm_ * 1e-6;
+        const double us_per_frame =
+            1000000.0 / (static_cast<double>(this->sample_rate_) * rate_scale);
+
+        for (uint32_t i = 0; i < frames; ++i) {
+            const uint8_t* base = pcm + static_cast<size_t>(i) * this->bytes_per_frame_;
+            const int32_t l = unpack_le_sample_to_i16(base, this->bytes_per_sample_);
+            const int32_t r =
+                unpack_le_sample_to_i16(base + this->bytes_per_sample_, this->bytes_per_sample_);
+            const int32_t peak = std::max(std::abs(l), std::abs(r));
+            const bool frame_ducking = (meta[i] & 0x01U) != 0U;
+            const auto frame_role = static_cast<ChannelRole>((meta[i] >> 1U) & 0x03U);
+            const bool frame_duck_transition = (meta[i] & 0x08U) != 0U;
+
+            if (!this->in_burst_) {
+                if (peak < QUIET_THRESHOLD) {
+                    this->quiet_frames_++;
+                } else if (peak >= TRIGGER_THRESHOLD && this->quiet_frames_ >= min_quiet_frames) {
+                    const double frames_before_end = static_cast<double>(frames - 1U - i);
+                    this->in_burst_ = true;
+                    this->burst_frames_ = 0;
+                    this->burst_start_us_ =
+                        finish_us - static_cast<int64_t>(std::llround(frames_before_end * us_per_frame));
+                    this->burst_energy_sum_ = 0.0;
+                    this->burst_weighted_frame_sum_ = 0.0;
+                    this->burst_sum_sq_l_ = 0.0;
+                    this->burst_sum_sq_r_ = 0.0;
+                    this->burst_eval_frames_ = 0;
+                    this->burst_zc_l_ = 0;
+                    this->burst_zc_r_ = 0;
+                    this->burst_max_lr_diff_ = 0;
+                    this->burst_role_snapshot_ = channel_role_to_cstr(frame_role);
+                    this->burst_ducking_snapshot_ = frame_ducking;
+                    this->burst_ducking_mixed_ = false;
+                    this->burst_quad_energy_.fill(0.0);
+                    this->burst_quad_frames_.fill(0);
+                } else if (peak >= TRIGGER_THRESHOLD) {
+                    this->quiet_frames_ = 0;
+                }
+            }
+
+            if (this->in_burst_) {
+                const double energy =
+                    static_cast<double>(l) * static_cast<double>(l) +
+                    static_cast<double>(r) * static_cast<double>(r);
+                this->burst_energy_sum_ += energy;
+                this->burst_weighted_frame_sum_ += static_cast<double>(this->burst_frames_) * energy;
+
+                if (frame_ducking != this->burst_ducking_snapshot_ || frame_duck_transition) {
+                    this->burst_ducking_mixed_ = true;
+                }
+                if (this->burst_frames_ >= quad_start) {
+                    const uint32_t q = (this->burst_frames_ - quad_start) / quad_step;
+                    if (q < 4U) {
+                        this->burst_quad_energy_[q] += energy;
+                        this->burst_quad_frames_[q]++;
+                    }
+                }
+
+                if (this->burst_frames_ >= eval_start && this->burst_frames_ < eval_end) {
+                    this->burst_sum_sq_l_ += static_cast<double>(l) * static_cast<double>(l);
+                    this->burst_sum_sq_r_ += static_cast<double>(r) * static_cast<double>(r);
+                    if (this->prev_l_ <= 0 && l > 0) {
+                        this->burst_zc_l_++;
+                    }
+                    if (this->prev_r_ <= 0 && r > 0) {
+                        this->burst_zc_r_++;
+                    }
+                    this->burst_max_lr_diff_ = std::max(this->burst_max_lr_diff_, std::abs(l - r));
+                    this->burst_eval_frames_++;
+                }
+                this->burst_frames_++;
+
+                if (this->burst_frames_ >= burst_capture_frames) {
+                    double min_q_rms = 1e18;
+                    double max_q_rms = 0.0;
+                    for (size_t q = 0; q < 4U; ++q) {
+                        if (this->burst_quad_frames_[q] > 0) {
+                            const double q_rms = std::sqrt(
+                                this->burst_quad_energy_[q] /
+                                static_cast<double>(this->burst_quad_frames_[q]));
+                            min_q_rms = std::min(min_q_rms, q_rms);
+                            max_q_rms = std::max(max_q_rms, q_rms);
+                        }
+                    }
+                    if (max_q_rms > 0.0 && (min_q_rms <= 0.0 || (max_q_rms / min_q_rms) > 1.25)) {
+                        this->burst_ducking_mixed_ = true;
+                    }
+                    const double eval_sec =
+                        static_cast<double>(this->burst_eval_frames_) /
+                        static_cast<double>(this->sample_rate_);
+                    const double centroid_frames =
+                        this->burst_energy_sum_ > 0.0
+                            ? (this->burst_weighted_frame_sum_ / this->burst_energy_sum_)
+                            : 0.0;
+                    // Energy centroid of the symmetric 250 ms burst is invariant to frequency
+                    // (440 Hz vs 880 Hz) and constant amplitude scaling (ducking).
+                    BurstObservation obs{};
+                    obs.onset_us =
+                        this->burst_start_us_ +
+                        static_cast<int64_t>(std::llround(centroid_frames * us_per_frame));
+                    obs.freq_l_hz = eval_sec > 0.0 ? static_cast<double>(this->burst_zc_l_) / eval_sec : 0.0;
+                    obs.freq_r_hz = eval_sec > 0.0 ? static_cast<double>(this->burst_zc_r_) / eval_sec : 0.0;
+                    obs.rms_l = this->burst_eval_frames_ > 0
+                                    ? std::sqrt(this->burst_sum_sq_l_ /
+                                                static_cast<double>(this->burst_eval_frames_))
+                                    : 0.0;
+                    obs.rms_r = this->burst_eval_frames_ > 0
+                                    ? std::sqrt(this->burst_sum_sq_r_ /
+                                                static_cast<double>(this->burst_eval_frames_))
+                                    : 0.0;
+                    obs.max_lr_diff = this->burst_max_lr_diff_;
+                    obs.channel_role = this->burst_role_snapshot_;
+                    obs.ducking = this->burst_ducking_snapshot_ && !this->burst_ducking_mixed_;
+                    obs.ducking_mixed = this->burst_ducking_mixed_;
+                    if (obs.rms_l >= 500.0 || obs.rms_r >= 500.0) {
+                        std::lock_guard<std::mutex> lock(this->stats_mu_);
+                        this->bursts_.push_back(std::move(obs));
+                    }
+                    this->in_burst_ = false;
+                    this->quiet_frames_ = 0;
+                }
+            }
+            this->prev_l_ = l;
+            this->prev_r_ = r;
+        }
+    }
+
+    void playout_loop() {
+        const size_t period_bytes = static_cast<size_t>(this->period_frames_) * this->bytes_per_frame_;
+        std::vector<uint8_t> period_buf(period_bytes, 0);
+        std::vector<uint8_t> period_meta(this->period_frames_, 0);
+
+        // Wait until the first chunk is written by SyncTask (ALSA start_threshold analog).
+        {
+            std::unique_lock<std::mutex> lock(this->mu_);
+            this->cv_.wait(lock, [this]() {
+                return this->stop_flag_.load(std::memory_order_acquire) || this->started_playout_;
+            });
+            if (this->stop_flag_.load(std::memory_order_acquire)) {
+                return;
+            }
+        }
+
+        const double rate_scale = 1.0 + this->drift_ppm_ * 1e-6;
+        const int64_t hw_origin_us = sendspin::monotonic_time_us();
+        uint64_t paced_frames = 0;
+
+        while (!this->stop_flag_.load(std::memory_order_acquire)) {
+            paced_frames += this->period_frames_;
+            const int64_t target_finish_us =
+                hw_origin_us + static_cast<int64_t>(std::llround(
+                                   static_cast<double>(paced_frames) * 1000000.0 /
+                                   (static_cast<double>(this->sample_rate_) * rate_scale)));
+
+            while (!this->stop_flag_.load(std::memory_order_acquire)) {
+                const int64_t now_us = sendspin::monotonic_time_us();
+                const int64_t remain_us = target_finish_us - now_us;
+                if (remain_us <= 0) {
+                    break;
+                }
+                if (remain_us > 1500) {
+                    std::this_thread::sleep_for(std::chrono::microseconds(remain_us - 1000));
+                } else {
+                    std::this_thread::yield();
+                }
+            }
+            if (this->stop_flag_.load(std::memory_order_acquire)) {
+                break;
+            }
+
+            size_t popped_bytes = 0;
+            {
+                std::lock_guard<std::mutex> lock(this->mu_);
+                popped_bytes = std::min(period_bytes, this->used_bytes_);
+                popped_bytes -= popped_bytes % this->bytes_per_frame_;
+                if (popped_bytes > 0) {
+                    const size_t popped_frames = popped_bytes / this->bytes_per_frame_;
+                    const size_t read_frame_pos = this->read_pos_ / this->bytes_per_frame_;
+                    const size_t first_meta =
+                        std::min(popped_frames, this->ring_capacity_frames_ - read_frame_pos);
+                    std::memcpy(period_meta.data(), this->meta_ring_.data() + read_frame_pos,
+                                first_meta);
+                    if (popped_frames > first_meta) {
+                        std::memcpy(period_meta.data() + first_meta, this->meta_ring_.data(),
+                                    popped_frames - first_meta);
+                    }
+
+                    const size_t first_part =
+                        std::min(popped_bytes, this->ring_capacity_bytes_ - this->read_pos_);
+                    std::memcpy(period_buf.data(), this->ring_.data() + this->read_pos_, first_part);
+                    if (popped_bytes > first_part) {
+                        std::memcpy(period_buf.data() + first_part, this->ring_.data(),
+                                    popped_bytes - first_part);
+                    }
+                    this->read_pos_ = (this->read_pos_ + popped_bytes) % this->ring_capacity_bytes_;
+                    this->used_bytes_ -= popped_bytes;
+                }
+            }
+            this->cv_.notify_all();
+
+            const int64_t observed_us = sendspin::monotonic_time_us();
+            const uint32_t played_frames =
+                static_cast<uint32_t>(popped_bytes / this->bytes_per_frame_);
+
+            if (played_frames > 0) {
+                this->total_played_frames_.fetch_add(played_frames, std::memory_order_relaxed);
+                // Hardware DMA finishes the period at the crystal-paced target_finish_us,
+                // unaffected by OS userspace timer-coalescing wakeup jitter.
+                this->analyze_played_block(period_buf.data(), period_meta.data(), played_frames,
+                                           target_finish_us);
+                this->player_.notify_playout_observed(PlayoutObservation{
+                    .generation = this->generation_,
+                    .frames_played = played_frames,
+                    .observed_at_us = observed_us,
+                    .finish_timestamp_us = target_finish_us,
+                    .error_bound_us = 100,
+                    .source = PlayoutClockSource::ALSA_HTIMESTAMP,
+                    .quality = PlayoutClockQuality::BOUNDED,
+                    .underrun = false,
+                });
+            } else {
+                this->total_underruns_.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
+
+    PlayerRole& player_;
+    double drift_ppm_{0.0};
+    uint32_t period_frames_{768};
+    uint32_t period_count_{4};
+
+    uint32_t sample_rate_{48000};
+    uint8_t channels_{2};
+    size_t bytes_per_sample_{2};
+    size_t bytes_per_frame_{4};
+    size_t ring_capacity_frames_{0};
+    size_t ring_capacity_bytes_{0};
+    uint32_t generation_{0};
+
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::vector<uint8_t> ring_;
+    std::vector<uint8_t> meta_ring_;
+    size_t read_pos_{0};
+    size_t write_pos_{0};
+    size_t used_bytes_{0};
+    bool started_playout_{false};
+    bool last_write_ducking_{false};
+    size_t duck_transition_frames_{0};
+    std::atomic<bool> stop_flag_{false};
+    std::thread thread_;
+
+    std::atomic<uint64_t> total_written_frames_{0};
+    std::atomic<uint64_t> total_played_frames_{0};
+    std::atomic<uint64_t> total_underruns_{0};
+
+    mutable std::mutex stats_mu_;
+    std::vector<BurstObservation> bursts_;
+    uint32_t quiet_frames_{0};
+    bool in_burst_{false};
+    uint32_t burst_frames_{0};
+    int64_t burst_start_us_{0};
+    double burst_energy_sum_{0.0};
+    double burst_weighted_frame_sum_{0.0};
+    double burst_sum_sq_l_{0.0};
+    double burst_sum_sq_r_{0.0};
+    uint32_t burst_eval_frames_{0};
+    uint32_t burst_zc_l_{0};
+    uint32_t burst_zc_r_{0};
+    int32_t burst_max_lr_diff_{0};
+    int32_t prev_l_{0};
+    int32_t prev_r_{0};
+    std::string burst_role_snapshot_{};
+    bool burst_ducking_snapshot_{false};
+    bool burst_ducking_mixed_{false};
+    std::array<double, 4> burst_quad_energy_{};
+    std::array<uint32_t, 4> burst_quad_frames_{};
+};
+
+std::string json_escape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 4);
+    for (char c : s) {
+        if (c == '"' || c == '\\') {
+            out.push_back('\\');
+        }
+        out.push_back(c);
+    }
+    return out;
+}
+
+}  // namespace
+
+int main(int argc, char* argv[]) {
+    std::signal(SIGINT, signal_handler);
+    std::signal(SIGTERM, signal_handler);
+
+    SpeakerOptions opts;
+    opts.listen_port = 18928;
+
+    static const struct option long_opts[] = {
+        {"url", required_argument, nullptr, 1},
+        {"client-id", required_argument, nullptr, 2},
+        {"name", required_argument, nullptr, 3},
+        {"listen-port", required_argument, nullptr, 4},
+        {"channel-role", required_argument, nullptr, 5},
+        {"codec", required_argument, nullptr, 6},
+        {"sink", required_argument, nullptr, 7},
+        {"clock-drift-ppm", required_argument, nullptr, 8},
+        {"period-frames", required_argument, nullptr, 9},
+        {"software-volume", no_argument, nullptr, 10},
+        {"no-udp-sync", no_argument, nullptr, 11},
+        {"duration-sec", required_argument, nullptr, 12},
+        {"duck-window", required_argument, nullptr, 13},
+        {"stats-json", required_argument, nullptr, 14},
+        {"log-level", required_argument, nullptr, 15},
+        {"help", no_argument, nullptr, 'h'},
+        {nullptr, 0, nullptr, 0},
+    };
+
+    int opt = 0;
+    while ((opt = getopt_long(argc, argv, "h", long_opts, nullptr)) != -1) {
+        switch (opt) {
+            case 1:
+                opts.url = optarg;
+                break;
+            case 2:
+                opts.client_id = optarg;
+                break;
+            case 3:
+                opts.name = optarg;
+                break;
+            case 4:
+                opts.listen_port = static_cast<uint16_t>(std::strtoul(optarg, nullptr, 10));
+                break;
+            case 5: {
+                auto role = channel_role_from_string(optarg);
+                if (!role.has_value()) {
+                    fprintf(stderr, "Invalid --channel-role: %s\n", optarg);
+                    return 1;
+                }
+                opts.initial_channel_role = *role;
+                break;
+            }
+            case 6:
+                opts.preferred_codec = optarg;
+                break;
+            case 7:
+                opts.sink_mode = optarg;
+                break;
+            case 8:
+                opts.clock_drift_ppm = std::strtod(optarg, nullptr);
+                break;
+            case 9:
+                opts.period_frames = static_cast<uint32_t>(std::strtoul(optarg, nullptr, 10));
+                break;
+            case 10:
+                opts.enable_software_volume = true;
+                break;
+            case 11:
+                opts.enable_udp_sync = false;
+                break;
+            case 12:
+                opts.duration_sec = std::strtod(optarg, nullptr);
+                break;
+            case 13: {
+                double s = 0.0;
+                double e = 0.0;
+                float db = -15.0f;
+                if (std::sscanf(optarg, "%lf:%lf:%f", &s, &e, &db) < 2) {
+                    fprintf(stderr, "Invalid --duck-window (expected start:end:db): %s\n", optarg);
+                    return 1;
+                }
+                opts.has_duck_window = true;
+                opts.duck_start_sec = s;
+                opts.duck_end_sec = e;
+                opts.duck_db = db;
+                break;
+            }
+            case 14:
+                opts.stats_json_path = optarg;
+                break;
+            case 15:
+                if (!parse_log_level(optarg, opts.log_level)) {
+                    fprintf(stderr, "Invalid --log-level: %s\n", optarg);
+                    return 1;
+                }
+                break;
+            case 'h':
+            default:
+                print_usage(argv[0]);
+                return opt == 'h' ? 0 : 1;
+        }
+    }
+
+    if (opts.url.empty()) {
+        fprintf(stderr, "Error: --url is required\n");
+        print_usage(argv[0]);
+        return 1;
+    }
+
+    SendspinClient::set_log_level(opts.log_level);
+
+    SendspinClientConfig client_cfg;
+    client_cfg.client_id = opts.client_id;
+    client_cfg.name = opts.name;
+    client_cfg.product_name = "UGREEN RK3308 Speaker (Host Runner)";
+    client_cfg.manufacturer = "UGREEN";
+    client_cfg.software_version = "0.2.0";
+    client_cfg.server_port = opts.listen_port;
+    // Keep WebSocket time sync as a slow fallback when UDP 4-timestamp sync is active.
+    if (opts.enable_udp_sync) {
+        client_cfg.time_burst_interval_ms = 60000;
+    }
+
+    auto client = std::make_unique<SendspinClient>(std::move(client_cfg));
+
+    PlayerRoleConfig player_cfg;
+    if (opts.preferred_codec == "pcm") {
+        player_cfg.audio_formats = {
+            {SendspinCodecFormat::PCM, 2, 48000, 24},
+            {SendspinCodecFormat::PCM, 2, 48000, 16},
+            {SendspinCodecFormat::OPUS, 2, 48000, 16},
+        };
+    } else if (opts.preferred_codec == "flac") {
+        player_cfg.audio_formats = {
+            {SendspinCodecFormat::FLAC, 2, 48000, 24},
+            {SendspinCodecFormat::FLAC, 2, 48000, 16},
+            {SendspinCodecFormat::OPUS, 2, 48000, 16},
+        };
+    } else {
+        player_cfg.audio_formats = {
+            {SendspinCodecFormat::OPUS, 2, 48000, 16},
+            {SendspinCodecFormat::PCM, 2, 48000, 24},
+        };
+    }
+    player_cfg.initial_channel_role = opts.initial_channel_role;
+    player_cfg.enable_software_volume = opts.enable_software_volume;
+    player_cfg.advertise_channel_role_command = true;
+    player_cfg.adaptive_clock = AdaptiveAudioClockConfig::stereo_pair_profile();
+
+    auto& player = client->add_player(std::move(player_cfg));
+    player.set_static_delay_adjustable(true);
+
+    VirtualPacedSink virtual_sink(player, opts.clock_drift_ppm, opts.period_frames,
+                                  opts.period_count);
+    const bool use_portaudio = (opts.sink_mode == "portaudio");
+#ifdef SENDSPIN_HAS_PORTAUDIO
+    PortAudioSink pa_sink;
+    SendspinExamplePlayoutObserver pa_observer(player);
+    if (use_portaudio) {
+        pa_sink.on_frames_played = [&pa_observer](uint32_t frames, int64_t timestamp) {
+            pa_observer.notify_portaudio_played(frames, timestamp);
+        };
+    }
+#else
+    if (use_portaudio) {
+        fprintf(stderr, "Error: PortAudio not compiled in; use --sink virtual\n");
+        return 1;
+    }
+#endif
+
+    std::atomic<uint64_t> role_changes{0};
+    std::atomic<uint64_t> stream_starts{0};
+    std::atomic<float> last_sync_error_us{0.0f};
+
+    struct RunnerPlayerListener : PlayerRoleListener {
+        PlayerRole& player;
+        VirtualPacedSink& virtual_sink;
+        bool use_portaudio;
+#ifdef SENDSPIN_HAS_PORTAUDIO
+        PortAudioSink& pa_sink;
+        SendspinExamplePlayoutObserver& pa_observer;
+#endif
+        std::atomic<uint64_t>& role_changes;
+        std::atomic<uint64_t>& stream_starts;
+
+        RunnerPlayerListener(PlayerRole& p, VirtualPacedSink& vs, bool use_pa,
+#ifdef SENDSPIN_HAS_PORTAUDIO
+                             PortAudioSink& pa, SendspinExamplePlayoutObserver& obs,
+#endif
+                             std::atomic<uint64_t>& rc, std::atomic<uint64_t>& ss)
+            : player(p),
+              virtual_sink(vs),
+              use_portaudio(use_pa),
+#ifdef SENDSPIN_HAS_PORTAUDIO
+              pa_sink(pa),
+              pa_observer(obs),
+#endif
+              role_changes(rc),
+              stream_starts(ss) {}
+
+        size_t on_audio_write(uint8_t* data, size_t length, uint32_t timeout_ms) override {
+#ifdef SENDSPIN_HAS_PORTAUDIO
+            if (use_portaudio) {
+                return pa_sink.write(data, length, timeout_ms);
+            }
+#endif
+            return virtual_sink.write(data, length, timeout_ms);
+        }
+
+        void on_stream_start() override {
+            stream_starts.fetch_add(1, std::memory_order_relaxed);
+            const auto& params = player.get_current_stream_params();
+            const uint32_t rate = params.sample_rate.value_or(48000U);
+            const uint8_t ch = params.channels.value_or(2U);
+            const uint8_t bits = params.bit_depth.value_or(16U);
+            fprintf(stderr, "[%s] stream/start: %u Hz %u ch %u-bit role=%s\n",
+                    params.codec.has_value() && *params.codec == SendspinCodecFormat::OPUS ? "opus"
+                                                                                           : "pcm",
+                    rate, ch, bits, channel_role_to_cstr(player.get_channel_role()));
+#ifdef SENDSPIN_HAS_PORTAUDIO
+            if (use_portaudio) {
+                pa_observer.reset_for_stream();
+                pa_sink.configure(rate, ch, bits);
+                return;
+            }
+#endif
+            virtual_sink.configure(rate, ch, bits);
+        }
+
+        void on_stream_end() override {
+#ifdef SENDSPIN_HAS_PORTAUDIO
+            if (use_portaudio) {
+                pa_sink.clear();
+                return;
+            }
+#endif
+            virtual_sink.stop();
+        }
+
+        void on_channel_role_changed(ChannelRole role) override {
+            role_changes.fetch_add(1, std::memory_order_relaxed);
+            fprintf(stderr, "[speaker] channel_role updated -> %s\n", channel_role_to_cstr(role));
+        }
+
+        void on_volume_changed(uint8_t vol) override {
+#ifdef SENDSPIN_HAS_PORTAUDIO
+            if (use_portaudio) {
+                pa_sink.set_volume(vol);
+            }
+#else
+            (void)vol;
+#endif
+        }
+
+        void on_mute_changed(bool muted) override {
+#ifdef SENDSPIN_HAS_PORTAUDIO
+            if (use_portaudio) {
+                pa_sink.set_muted(muted);
+            }
+#else
+            (void)muted;
+#endif
+        }
+    };
+
+    struct RunnerClientListener : SendspinClientListener {
+        std::atomic<float>& last_sync_error_us;
+        explicit RunnerClientListener(std::atomic<float>& err) : last_sync_error_us(err) {}
+        void on_time_sync_updated(float error) override {
+            last_sync_error_us.store(error, std::memory_order_relaxed);
+        }
+    };
+
+    struct AlwaysReadyNetwork : SendspinNetworkProvider {
+        bool is_network_ready() override { return true; }
+    };
+
+    RunnerPlayerListener player_listener{
+        player,
+        virtual_sink,
+        use_portaudio,
+#ifdef SENDSPIN_HAS_PORTAUDIO
+        pa_sink,
+        pa_observer,
+#endif
+        role_changes,
+        stream_starts,
+    };
+    RunnerClientListener client_listener{last_sync_error_us};
+    AlwaysReadyNetwork network;
+
+    player.set_listener(&player_listener);
+    client->set_listener(&client_listener);
+    client->set_network_provider(&network);
+
+    if (!client->start_server()) {
+        fprintf(stderr, "Failed to start SendspinClient\n");
+        return 1;
+    }
+
+    fprintf(stderr, "[%s] connecting to %s (role=%s, drift=%.1f ppm, sink=%s)\n",
+            opts.client_id.c_str(), opts.url.c_str(),
+            channel_role_to_cstr(opts.initial_channel_role), opts.clock_drift_ppm,
+            opts.sink_mode.c_str());
+    client->connect_to(opts.url);
+
+    // Out-of-band UDP 4-timestamp sync client, started automatically once server/hello advertises
+    // udp_sync_port.
+    UdpTimeSyncClient udp_client;
+    uint16_t active_udp_port = 0;
+    std::atomic<uint64_t> udp_measurements{0};
+    std::atomic<int64_t> udp_min_rtt_us{std::numeric_limits<int64_t>::max()};
+    std::atomic<int64_t> udp_last_offset_us{0};
+    std::atomic<uint64_t> udp_timeouts{0};
+
+    const std::string server_ip = extract_host_from_ws_url(opts.url);
+    const auto start_wall = std::chrono::steady_clock::now();
+
+    while (g_running.load(std::memory_order_acquire)) {
+        client->loop();
+
+        const auto elapsed =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - start_wall).count();
+
+        if (opts.enable_udp_sync && active_udp_port == 0 && client->is_connected()) {
+            auto info = client->get_server_information();
+            if (info.has_value() && info->udp_sync_port.has_value() && *info->udp_sync_port > 0) {
+                active_udp_port = *info->udp_sync_port;
+                UdpTimeSyncClientConfig ucfg;
+                ucfg.server_ip = server_ip;
+                ucfg.server_port = active_udp_port;
+                ucfg.client_id = opts.client_id;
+                ucfg.heartbeat_interval_ms = 500;
+                ucfg.heartbeat_timeout_ms = 3000;
+                ucfg.initial_burst_count = 8;
+                ucfg.initial_burst_spacing_ms = 20;
+                ucfg.steady_probes_per_tick = 3;
+
+                if (udp_client.start(
+                        ucfg,
+                        [&](const UdpSyncMeasurement& m) {
+                            udp_measurements.fetch_add(1, std::memory_order_relaxed);
+                            udp_last_offset_us.store(m.offset_us, std::memory_order_relaxed);
+                            int64_t prev_min = udp_min_rtt_us.load(std::memory_order_relaxed);
+                            while (m.rtt_us < prev_min &&
+                                   !udp_min_rtt_us.compare_exchange_weak(prev_min, m.rtt_us)) {
+                            }
+                            client->apply_external_time_measurement(m.offset_us, m.max_error_us,
+                                                                    m.client_recv_us);
+                        },
+                        [&]() { udp_timeouts.fetch_add(1, std::memory_order_relaxed); })) {
+                    fprintf(stderr, "[%s] UDP 4-timestamp sync started -> %s:%u\n",
+                            opts.client_id.c_str(), server_ip.c_str(), active_udp_port);
+                }
+            }
+        }
+
+        if (opts.has_duck_window) {
+            const bool should_duck =
+                (elapsed >= opts.duck_start_sec && elapsed < opts.duck_end_sec);
+            if (should_duck != player.is_ducking()) {
+                player.set_ducking(should_duck, opts.duck_db);
+                fprintf(stderr, "[%s] local ducking -> %s (%.1f dB)\n", opts.client_id.c_str(),
+                        should_duck ? "ON" : "OFF", opts.duck_db);
+            }
+        }
+
+        if (opts.duration_sec > 0.0 && elapsed >= opts.duration_sec) {
+            break;
+        }
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+
+    const std::string final_role_str = channel_role_to_cstr(player.get_channel_role());
+
+    // Strict teardown order:
+    // 1. Stop UDP thread so no more measurements enter client.
+    // 2. Disconnect and destroy SendspinClient (joins SyncTask & WS threads) BEFORE listeners/sinks.
+    // 3. Stop virtual sink after SyncTask has exited.
+    udp_client.stop();
+    client->disconnect(SendspinGoodbyeReason::SHUTDOWN);
+    virtual_sink.stop();  // Unblocks any in-flight on_audio_write immediately
+    client.reset();       // Joins SyncTask while virtual_sink & listeners are still alive
+
+    const int64_t min_rtt = udp_min_rtt_us.load(std::memory_order_relaxed);
+    const int64_t reported_min_rtt = (min_rtt == std::numeric_limits<int64_t>::max()) ? -1 : min_rtt;
+    const auto bursts = virtual_sink.bursts();
+
+    fprintf(stderr,
+            "[%s] summary: udp_port=%u udp_samples=%llu min_rtt_us=%lld played_frames=%llu "
+            "underruns=%llu final_role=%s bursts=%zu\n",
+            opts.client_id.c_str(), active_udp_port,
+            static_cast<unsigned long long>(udp_measurements.load()),
+            static_cast<long long>(reported_min_rtt),
+            static_cast<unsigned long long>(virtual_sink.total_played_frames()),
+            static_cast<unsigned long long>(virtual_sink.total_underruns()),
+            final_role_str.c_str(), bursts.size());
+
+    if (!opts.stats_json_path.empty()) {
+        std::ofstream out(opts.stats_json_path);
+        if (out.is_open()) {
+            out << "{\n";
+            out << "  \"client_id\": \"" << json_escape(opts.client_id) << "\",\n";
+            out << "  \"name\": \"" << json_escape(opts.name) << "\",\n";
+            out << "  \"clock_drift_ppm\": " << opts.clock_drift_ppm << ",\n";
+            out << "  \"udp_sync_port\": " << active_udp_port << ",\n";
+            out << "  \"udp_measurements\": " << udp_measurements.load() << ",\n";
+            out << "  \"udp_min_rtt_us\": " << reported_min_rtt << ",\n";
+            out << "  \"udp_last_offset_us\": " << udp_last_offset_us.load() << ",\n";
+            out << "  \"kalman_error_us\": " << last_sync_error_us.load() << ",\n";
+            out << "  \"udp_timeouts\": " << udp_timeouts.load() << ",\n";
+            out << "  \"stream_starts\": " << stream_starts.load() << ",\n";
+            out << "  \"role_changes\": " << role_changes.load() << ",\n";
+            out << "  \"final_channel_role\": \"" << final_role_str << "\",\n";
+            out << "  \"played_frames\": " << virtual_sink.total_played_frames() << ",\n";
+            out << "  \"underruns\": " << virtual_sink.total_underruns() << ",\n";
+            out << "  \"bursts\": [\n";
+            for (size_t i = 0; i < bursts.size(); ++i) {
+                const auto& b = bursts[i];
+                out << "    {\"onset_us\": " << b.onset_us << ", \"freq_l_hz\": " << b.freq_l_hz
+                    << ", \"freq_r_hz\": " << b.freq_r_hz << ", \"rms_l\": " << b.rms_l
+                    << ", \"rms_r\": " << b.rms_r << ", \"max_lr_diff\": " << b.max_lr_diff
+                    << ", \"channel_role\": \"" << b.channel_role << "\", \"ducking\": "
+                    << (b.ducking ? "true" : "false") << ", \"ducking_mixed\": "
+                    << (b.ducking_mixed ? "true" : "false") << "}";
+                if (i + 1 < bursts.size()) {
+                    out << ",";
+                }
+                out << "\n";
+            }
+            out << "  ]\n";
+            out << "}\n";
+        }
+    }
+
+    return 0;
+}

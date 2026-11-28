@@ -607,6 +607,9 @@ DecodeResult SyncTask::decode_chunk(SyncContext& sync_context) {
                 sync_context.current_stream_info = decoded_stream_info;
                 sync_context.bytes_per_frame = sync_context.current_stream_info.frames_to_bytes(1);
             }
+            sync_context.gain_ramp.configure(decoded_stream_info.get_sample_rate(),
+                                             this->player_impl_->config.gain_ramp_ms);
+            sync_context.gain_ramp.reset(this->player_impl_->compute_target_output_gain());
 
             if (this->player_impl_->config.adaptive_clock.enabled) {
                 if (!sync_context.resampler ||
@@ -622,6 +625,18 @@ DecodeResult SyncTask::decode_chunk(SyncContext& sync_context) {
                              WindowedSincResampler::MAX_CORRECTION_PPM);
                 drift_config.maximum_step_ppm =
                     this->player_impl_->config.adaptive_clock.maximum_step_ppm;
+                if (this->player_impl_->config.adaptive_clock.proportional_gain > 0.0) {
+                    drift_config.proportional_gain =
+                        this->player_impl_->config.adaptive_clock.proportional_gain;
+                }
+                if (this->player_impl_->config.adaptive_clock.integral_gain > 0.0) {
+                    drift_config.integral_gain =
+                        this->player_impl_->config.adaptive_clock.integral_gain;
+                }
+                if (this->player_impl_->config.adaptive_clock.deadband_us >= 0) {
+                    drift_config.deadband_us =
+                        this->player_impl_->config.adaptive_clock.deadband_us;
+                }
                 sync_context.drift_controller =
                     std::make_unique<AudioDriftController>(drift_config);
                 sync_context.asrc_has_origin = false;
@@ -697,6 +712,16 @@ DecodeResult SyncTask::decode_chunk(SyncContext& sync_context) {
         }
         sync_context.decode_buffer->increase_buffer_length(decoded_size);
         sync_context.decoded_timestamp = client_timestamp;
+
+        const uint8_t stream_channels = sync_context.current_stream_info.get_channels();
+        const size_t bytes_per_sample =
+            stream_channels > 0 ? (sync_context.bytes_per_frame / stream_channels) : 0U;
+        const uint32_t decoded_frames =
+            sync_context.current_stream_info.bytes_to_frames(sync_context.decode_buffer->available());
+        apply_channel_role_in_place(sync_context.decode_buffer->get_buffer_start(), decoded_frames,
+                                    stream_channels, bytes_per_sample,
+                                    this->player_impl_->get_channel_role());
+
         if (this->player_impl_->config.adaptive_clock.enabled) {
             const DecodeResult resample_result =
                 this->apply_adaptive_resampling(sync_context, client_timestamp);
@@ -706,6 +731,12 @@ DecodeResult SyncTask::decode_chunk(SyncContext& sync_context) {
                 return resample_result;
             }
         }
+
+        const uint32_t output_frames =
+            sync_context.current_stream_info.bytes_to_frames(sync_context.decode_buffer->available());
+        sync_context.gain_ramp.process_in_place(sync_context.decode_buffer->get_buffer_start(),
+                                                output_frames, stream_channels, bytes_per_sample,
+                                                this->player_impl_->compute_target_output_gain());
     }
 
     // Return the encoded entry to the ring buffer
@@ -825,6 +856,11 @@ void SyncTask::drain_adaptive_resampler(SyncContext& sync_context) {
                                  destination + sample * bytes_per_sample, bytes_per_sample);
     }
     sync_context.decode_buffer->increase_buffer_length(output_bytes);
+    const uint32_t tail_frames =
+        sync_context.current_stream_info.bytes_to_frames(sync_context.decode_buffer->available());
+    sync_context.gain_ramp.process_in_place(sync_context.decode_buffer->get_buffer_start(),
+                                            tail_frames, channels, bytes_per_sample,
+                                            this->player_impl_->compute_target_output_gain());
     while (sync_context.decode_buffer->available() > 0 &&
            !(this->event_flags_.get() & COMMAND_STOP)) {
         const size_t bytes_written =

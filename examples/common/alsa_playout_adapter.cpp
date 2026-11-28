@@ -55,7 +55,19 @@ int AlsaPlayoutAdapter::configure_monotonic_timestamps() {
     if (rc < 0) {
         return rc;
     }
+#ifdef SND_PCM_TSTAMP_TYPE_MONOTONIC_RAW
+    rc = snd_pcm_sw_params_set_tstamp_type(pcm_, params, SND_PCM_TSTAMP_TYPE_MONOTONIC_RAW);
+    if (rc < 0) {
 #ifdef SND_PCM_TSTAMP_TYPE_MONOTONIC
+        rc = snd_pcm_sw_params_set_tstamp_type(pcm_, params, SND_PCM_TSTAMP_TYPE_MONOTONIC);
+        if (rc < 0) {
+            return rc;
+        }
+#else
+        return rc;
+#endif
+    }
+#elif defined(SND_PCM_TSTAMP_TYPE_MONOTONIC)
     rc = snd_pcm_sw_params_set_tstamp_type(pcm_, params, SND_PCM_TSTAMP_TYPE_MONOTONIC);
     if (rc < 0) {
         return rc;
@@ -195,9 +207,7 @@ int AlsaPlayoutAdapter::recover_stream_error(int error_code) {
         return error_code;
     }
 
-    const int64_t now_us = std::chrono::duration_cast<std::chrono::microseconds>(
-                               std::chrono::steady_clock::now().time_since_epoch())
-                               .count();
+    const int64_t now_us = sendspin::monotonic_time_us();
     emit_if_present(PlayoutObservation{
         .generation = generation_,
         .frames_played = 0,

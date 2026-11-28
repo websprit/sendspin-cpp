@@ -13,7 +13,7 @@
 // limitations under the License.
 
 /// @file time.h
-/// @brief Platform-abstracted monotonic time source providing microsecond resolution
+/// @brief Platform-abstracted raw monotonic time source providing microsecond resolution
 
 #pragma once
 
@@ -33,7 +33,57 @@ inline int64_t platform_time_us() {
 
 }  // namespace sendspin
 
-#else  // Host
+#elif defined(__linux__)
+
+#include <chrono>
+#include <ctime>
+
+namespace sendspin {
+
+/// @brief Returns raw monotonic time in microseconds (Linux CLOCK_MONOTONIC_RAW)
+/// Immune to NTP/adjtime frequency slewing so multi-room clock sync tracks the crystal directly.
+inline int64_t platform_time_us() {
+    struct timespec ts {};
+#ifdef CLOCK_MONOTONIC_RAW
+    if (clock_gettime(CLOCK_MONOTONIC_RAW, &ts) == 0) {
+        return static_cast<int64_t>(ts.tv_sec) * 1000000LL +
+               static_cast<int64_t>(ts.tv_nsec) / 1000LL;
+    }
+#endif
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+        return static_cast<int64_t>(ts.tv_sec) * 1000000LL +
+               static_cast<int64_t>(ts.tv_nsec) / 1000LL;
+    }
+    auto now = std::chrono::steady_clock::now();
+    return std::chrono::duration_cast<std::chrono::microseconds>(now.time_since_epoch()).count();
+}
+
+}  // namespace sendspin
+
+#elif defined(__APPLE__)
+
+#include <chrono>
+#include <ctime>
+
+namespace sendspin {
+
+/// @brief Returns raw monotonic time in microseconds (macOS CLOCK_UPTIME_RAW)
+/// Immune to NTP/adjtime frequency slewing.
+inline int64_t platform_time_us() {
+    struct timespec ts {};
+#ifdef CLOCK_UPTIME_RAW
+    if (clock_gettime(CLOCK_UPTIME_RAW, &ts) == 0) {
+        return static_cast<int64_t>(ts.tv_sec) * 1000000LL +
+               static_cast<int64_t>(ts.tv_nsec) / 1000LL;
+    }
+#endif
+    auto now = std::chrono::steady_clock::now();
+    return std::chrono::duration_cast<std::chrono::microseconds>(now.time_since_epoch()).count();
+}
+
+}  // namespace sendspin
+
+#else  // Generic Host
 
 #include <chrono>
 
