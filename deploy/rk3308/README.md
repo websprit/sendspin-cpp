@@ -2,7 +2,20 @@
 
 ## 1. 极简 Player-Only + ALSA 交叉编译
 
-在 Linux ARM64 容器或 Buildroot 交叉编译环境中使用极简裁剪配置：
+### 方式 A：在 Apple Silicon Mac 上使用官方 Buildroot SDK（`arm-buildroot-linux-gnueabihf` 32-bit armhf）
+
+利用 [Dockerfile.buildroot-sdk](Dockerfile.buildroot-sdk) 与 OrbStack（`linux/amd64`）将官方 SDK 打包进本地 ext4 镜像并一键交叉编译：
+
+```bash
+# 从仓库根目录运行（首次会自动构建 rk3308-buildroot-sdk:local 镜像并完成 relocate-sdk.sh）
+scripts/build_rk3308_armhf.sh \
+  --sdk-tarball ./arm-buildroot-linux-gnueabihf_sdk-buildroot.tar.gz \
+  --out-dir ./output/rk3308-armhf
+```
+
+> 实测产出 32-bit ARMv8-A 硬浮点 ELF（`arm-buildroot-linux-gnueabihf`，strip 后仅 **486 KB**），动态依赖仅 `libasound.so.2`、`libstdc++.so.6`、`libm.so.6`、`libgcc_s.so.1`、`libc.so.6`、`ld-linux-armhf.so.3`（100% 匹配板端 SDK sysroot）。
+
+### 方式 B：在原生 Linux ARM64 环境中编译（`aarch64`）
 
 ```bash
 cmake -G Ninja -S sendspin-cpp -B build-rk3308 \
@@ -15,8 +28,6 @@ cmake -G Ninja -S sendspin-cpp -B build-rk3308 \
 cmake --build build-rk3308 -j
 strip build-rk3308/examples/speaker_daemon/sendspin_speaker
 ```
-
-> 产物仅依赖 `libasound.so.2`、`libstdc++`、`libm`、`libc`（strip 后 `< 800 KB`），无需 PortAudio、Avahi/mDNS、OpenSSL 或系统 libopus（Opus 为定点内嵌构建）。
 
 ## 2. 板端安装（支持 3 种固件形态）
 

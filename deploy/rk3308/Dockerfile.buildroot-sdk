@@ -1,0 +1,34 @@
+# Local cross-compilation image for RK3308 32-bit armhf Buildroot SDK
+# Build on Apple Silicon Mac via OrbStack (Rosetta 2):
+#   docker build --platform linux/amd64 -t rk3308-buildroot-sdk:local -f Dockerfile.buildroot-sdk <context-with-tarball>
+FROM --platform=linux/amd64 debian:bookworm-slim
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates \
+      cmake \
+      ninja-build \
+      make \
+      pkg-config \
+      file \
+      patch \
+      git \
+      python3 \
+      qemu-user \
+    && rm -rf /var/lib/apt/lists/*
+
+# Unpack Buildroot SDK onto native Linux ext4 (case-sensitive) and relocate once
+RUN mkdir -p /opt/rk3308-sdk
+COPY arm-buildroot-linux-gnueabihf_sdk-buildroot.tar.gz /tmp/sdk.tar.gz
+RUN tar -xzf /tmp/sdk.tar.gz --strip-components=1 -C /opt/rk3308-sdk \
+    && rm -f /tmp/sdk.tar.gz \
+    && /opt/rk3308-sdk/relocate-sdk.sh
+
+ENV RK3308_SDK=/opt/rk3308-sdk
+ENV RK3308_SYSROOT=/opt/rk3308-sdk/arm-buildroot-linux-gnueabihf/sysroot
+ENV PATH="/opt/rk3308-sdk/bin:/opt/rk3308-sdk/sbin:${PATH}"
+ENV PKG_CONFIG_SYSROOT_DIR=/opt/rk3308-sdk/arm-buildroot-linux-gnueabihf/sysroot
+ENV PKG_CONFIG_LIBDIR=/opt/rk3308-sdk/arm-buildroot-linux-gnueabihf/sysroot/usr/lib/pkgconfig:/opt/rk3308-sdk/arm-buildroot-linux-gnueabihf/sysroot/usr/share/pkgconfig
+
+WORKDIR /work
