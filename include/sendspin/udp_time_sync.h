@@ -124,6 +124,7 @@ private:
     std::vector<int64_t> rtt_window_{};
     size_t window_write_idx_{0};
     size_t consecutive_outliers_{0};
+    std::optional<UdpSyncMeasurement> best_outlier_{};
     uint64_t accepted_count_{0};
     uint64_t rejected_outlier_count_{0};
 };

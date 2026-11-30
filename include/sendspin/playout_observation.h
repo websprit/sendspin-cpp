@@ -115,4 +115,21 @@ private:
     bool has_observation_{};
 };
 
+/// @brief Translates a driver timestamp from `sample_domain` (e.g. Linux CLOCK_MONOTONIC) into
+/// `raw_domain` (sendspin::monotonic_time_us() / CLOCK_MONOTONIC_RAW) while rejecting invalid,
+/// zero, or mismatched-epoch (e.g. CLOCK_REALTIME) timestamps whose distance from
+/// `sample_domain_now_us` exceeds `max_skew_us`.
+inline std::optional<int64_t> align_clock_domain_timestamp_us(
+    int64_t sample_ts_us, int64_t sample_domain_now_us, int64_t raw_domain_now_us,
+    int64_t max_skew_us = INT64_C(2'000'000)) {
+    if (sample_ts_us <= 0 || max_skew_us <= 0) {
+        return std::nullopt;
+    }
+    const int64_t age_us = sample_domain_now_us - sample_ts_us;
+    if (age_us > max_skew_us || age_us < -max_skew_us) {
+        return std::nullopt;
+    }
+    return raw_domain_now_us - age_us;
+}
+
 }  // namespace sendspin

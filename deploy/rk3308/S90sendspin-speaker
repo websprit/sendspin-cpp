@@ -46,6 +46,7 @@ start() {
         --codec "${CODEC:-opus}" \
         --sink "${SINK_MODE:-alsa}" \
         --alsa-device "${ALSA_DEVICE:-hw:0,0}" \
+        --alsa-format "${ALSA_FORMAT:-auto}" \
         --period-frames "${PERIOD_FRAMES:-768}" \
         --periods "${PERIODS:-4}" \
         --rt-priority "${RT_PRIORITY:-65}" \

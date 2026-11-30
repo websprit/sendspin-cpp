@@ -138,6 +138,7 @@ void UdpTimeSyncFilter::reset() {
     this->rtt_window_.clear();
     this->window_write_idx_ = 0;
     this->consecutive_outliers_ = 0;
+    this->best_outlier_.reset();
     this->accepted_count_ = 0;
     this->rejected_outlier_count_ = 0;
 }
@@ -174,34 +175,45 @@ std::optional<UdpSyncMeasurement> UdpTimeSyncFilter::process_timestamps(int64_t 
         return std::nullopt;
     }
 
-    if (this->rtt_window_.size() >= this->config_.min_baseline_samples) {
-        const int64_t baseline_min = this->min_rtt_us();
-        if (rtt_us > baseline_min + this->config_.outlier_margin_us) {
-            this->consecutive_outliers_++;
-            if (this->consecutive_outliers_ < this->config_.max_consecutive_outliers) {
-                this->rejected_outlier_count_++;
-                return std::nullopt;
-            }
-            // Sustained latency floor shift: re-anchor baseline window to avoid lock-out.
-            this->rtt_window_.clear();
-            this->window_write_idx_ = 0;
-            this->consecutive_outliers_ = 0;
-        }
-    }
-
-    this->consecutive_outliers_ = 0;
-    this->push_rtt_sample(rtt_us);
-    this->accepted_count_++;
-
     // Exact integer NTP offset: ((t2 - t1) + (t3 - t4)) / 2
     const int64_t offset_us = ((t2_us - t1_us) + (t3_us - t4_us)) / 2;
     const int64_t min_err = std::max<int64_t>(this->config_.min_error_bound_us, 1LL);
-    return UdpSyncMeasurement{
+    const UdpSyncMeasurement current{
         .offset_us = offset_us,
         .max_error_us = std::max<int64_t>(rtt_us / 2, min_err),
         .rtt_us = rtt_us,
         .client_recv_us = t4_us,
     };
+
+    if (this->rtt_window_.size() >= this->config_.min_baseline_samples) {
+        const int64_t baseline_min = this->min_rtt_us();
+        if (rtt_us > baseline_min + this->config_.outlier_margin_us) {
+            this->consecutive_outliers_++;
+            if (!this->best_outlier_.has_value() || rtt_us < this->best_outlier_->rtt_us) {
+                this->best_outlier_ = current;
+            }
+            if (this->consecutive_outliers_ < this->config_.max_consecutive_outliers) {
+                this->rejected_outlier_count_++;
+                return std::nullopt;
+            }
+            // Sustained latency floor shift: re-anchor baseline using the lowest-RTT sample
+            // observed across the outlier run rather than blindly admitting a peak spike.
+            const UdpSyncMeasurement chosen = *this->best_outlier_;
+            this->rtt_window_.clear();
+            this->window_write_idx_ = 0;
+            this->consecutive_outliers_ = 0;
+            this->best_outlier_.reset();
+            this->push_rtt_sample(chosen.rtt_us);
+            this->accepted_count_++;
+            return chosen;
+        }
+    }
+
+    this->consecutive_outliers_ = 0;
+    this->best_outlier_.reset();
+    this->push_rtt_sample(rtt_us);
+    this->accepted_count_++;
+    return current;
 }
 
 // ============================================================================

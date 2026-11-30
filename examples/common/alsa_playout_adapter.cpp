@@ -9,6 +9,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <ctime>
 #include <limits>
 #include <utility>
 
@@ -19,7 +20,7 @@
 namespace sendspin {
 namespace {
 
-int64_t htimestamp_to_monotonic_us(const snd_htimestamp_t& timestamp) {
+int64_t timespec_to_us(const struct timespec& timestamp) {
     const int64_t seconds = static_cast<int64_t>(timestamp.tv_sec);
     const int64_t nanoseconds = static_cast<int64_t>(timestamp.tv_nsec);
     return seconds * INT64_C(1'000'000) + nanoseconds / INT64_C(1'000);
@@ -27,6 +28,29 @@ int64_t htimestamp_to_monotonic_us(const snd_htimestamp_t& timestamp) {
 
 bool valid_htimestamp(const snd_htimestamp_t& timestamp) {
     return timestamp.tv_sec > 0 || timestamp.tv_nsec > 0;
+}
+
+/// @brief Translates an ALSA htimestamp into sendspin::monotonic_time_us() (CLOCK_MONOTONIC_RAW)
+/// domain using bracketed clock sampling when ALSA fell back to CLOCK_MONOTONIC.
+std::optional<int64_t> translate_alsa_htimestamp_to_raw_us(const snd_htimestamp_t& timestamp,
+                                                           AlsaTimestampDomain domain) {
+    if (!valid_htimestamp(timestamp) || domain == AlsaTimestampDomain::UNKNOWN) {
+        return std::nullopt;
+    }
+    const int64_t ts_us = timespec_to_us(timestamp);
+    if (domain == AlsaTimestampDomain::MONOTONIC_RAW) {
+        const int64_t raw_now = sendspin::monotonic_time_us();
+        return align_clock_domain_timestamp_us(ts_us, raw_now, raw_now);
+    }
+    // Bracket CLOCK_MONOTONIC read between two CLOCK_MONOTONIC_RAW reads (~1-2 us precision).
+    const int64_t raw_before = sendspin::monotonic_time_us();
+    struct timespec mono_now {};
+    if (clock_gettime(CLOCK_MONOTONIC, &mono_now) != 0) {
+        return std::nullopt;
+    }
+    const int64_t raw_after = sendspin::monotonic_time_us();
+    const int64_t raw_mid = raw_before + (raw_after - raw_before) / 2;
+    return align_clock_domain_timestamp_us(ts_us, timespec_to_us(mono_now), raw_mid);
 }
 
 }  // namespace
@@ -42,6 +66,7 @@ AlsaPlayoutAdapter::AlsaPlayoutAdapter(Config config)
 }
 
 int AlsaPlayoutAdapter::configure_monotonic_timestamps() {
+    timestamp_domain_ = AlsaTimestampDomain::UNKNOWN;
     if (pcm_ == nullptr) {
         return -EINVAL;
     }
@@ -56,25 +81,49 @@ int AlsaPlayoutAdapter::configure_monotonic_timestamps() {
     if (rc < 0) {
         return rc;
     }
-#ifdef SND_PCM_TSTAMP_TYPE_MONOTONIC_RAW
+    AlsaTimestampDomain negotiated = AlsaTimestampDomain::UNKNOWN;
+#if defined(SND_LIB_VERSION) && SND_LIB_VERSION >= SND_LIB_VER(1, 0, 29)
     rc = snd_pcm_sw_params_set_tstamp_type(pcm_, params, SND_PCM_TSTAMP_TYPE_MONOTONIC_RAW);
-    if (rc < 0) {
-#ifdef SND_PCM_TSTAMP_TYPE_MONOTONIC
+    if (rc == 0) {
+        negotiated = AlsaTimestampDomain::MONOTONIC_RAW;
+    } else {
         rc = snd_pcm_sw_params_set_tstamp_type(pcm_, params, SND_PCM_TSTAMP_TYPE_MONOTONIC);
-        if (rc < 0) {
+        if (rc == 0) {
+            negotiated = AlsaTimestampDomain::MONOTONIC;
+        } else {
             return rc;
         }
-#else
-        return rc;
-#endif
     }
-#elif defined(SND_PCM_TSTAMP_TYPE_MONOTONIC)
+#elif defined(SND_LIB_VERSION) && SND_LIB_VERSION >= SND_LIB_VER(1, 0, 22)
     rc = snd_pcm_sw_params_set_tstamp_type(pcm_, params, SND_PCM_TSTAMP_TYPE_MONOTONIC);
-    if (rc < 0) {
+    if (rc == 0) {
+        negotiated = AlsaTimestampDomain::MONOTONIC;
+    } else {
         return rc;
     }
 #endif
-    return snd_pcm_sw_params(pcm_, params);
+    rc = snd_pcm_sw_params(pcm_, params);
+    if (rc == 0) {
+#if defined(SND_LIB_VERSION) && SND_LIB_VERSION >= SND_LIB_VER(1, 0, 29)
+        snd_pcm_tstamp_type_t actual_type = SND_PCM_TSTAMP_TYPE_GETTIMEOFDAY;
+        if (snd_pcm_sw_params_current(pcm_, params) == 0 &&
+            snd_pcm_sw_params_get_tstamp_type(params, &actual_type) == 0) {
+            if (actual_type == SND_PCM_TSTAMP_TYPE_MONOTONIC_RAW) {
+                negotiated = AlsaTimestampDomain::MONOTONIC_RAW;
+            } else if (actual_type == SND_PCM_TSTAMP_TYPE_MONOTONIC) {
+                negotiated = AlsaTimestampDomain::MONOTONIC;
+            } else {
+                negotiated = AlsaTimestampDomain::UNKNOWN;
+            }
+        }
+#endif
+        timestamp_domain_ = negotiated;
+    }
+    return rc;
+}
+
+AlsaTimestampDomain AlsaPlayoutAdapter::timestamp_domain() const {
+    return timestamp_domain_;
 }
 
 void AlsaPlayoutAdapter::reset(uint32_t generation) {
@@ -177,19 +226,40 @@ std::optional<PlayoutObservation> AlsaPlayoutAdapter::poll_status() {
 
     snd_htimestamp_t timestamp{};
     snd_pcm_status_get_htstamp(status, &timestamp);
-    if (!valid_htimestamp(timestamp)) {
-        return std::nullopt;
+    snd_pcm_sframes_t delay = snd_pcm_status_get_delay(status);
+    if (delay <= 0) {
+        snd_pcm_sframes_t queried_delay = 0;
+        if (snd_pcm_delay(pcm_, &queried_delay) == 0 && queried_delay > 0) {
+            delay = queried_delay;
+        }
+    }
+    const uint64_t queued_frames = delay > 0 ? static_cast<uint64_t>(delay) : 0;
+
+    const auto aligned_raw_us = translate_alsa_htimestamp_to_raw_us(timestamp, timestamp_domain_);
+    if (aligned_raw_us.has_value()) {
+        auto observation = tracker_.observe_queue(PlayoutQueueSnapshot{
+            .generation = generation_,
+            .observed_at_us = *aligned_raw_us,
+            .queued_frames = queued_frames,
+            .error_bound_us = timestamp_error_bound_us_,
+            .source = PlayoutClockSource::ALSA_HTIMESTAMP,
+            .quality = PlayoutClockQuality::BOUNDED,
+            .underrun = underrun,
+        });
+        emit_if_present(observation);
+        return observation;
     }
 
-    const snd_pcm_sframes_t delay = snd_pcm_status_get_delay(status);
-    const uint64_t queued_frames = delay > 0 ? static_cast<uint64_t>(delay) : 0;
+    // Fallback for vendor ALSA ioplug/extplug backends (e.g. RKStudio plugins) that omit
+    // htimestamp or report a non-monotonic epoch: report an ESTIMATED queue observation in the
+    // CLOCK_MONOTONIC_RAW domain so SyncTask never stalls waiting for playout feedback.
     auto observation = tracker_.observe_queue(PlayoutQueueSnapshot{
         .generation = generation_,
-        .observed_at_us = htimestamp_to_monotonic_us(timestamp),
+        .observed_at_us = sendspin::monotonic_time_us(),
         .queued_frames = queued_frames,
-        .error_bound_us = timestamp_error_bound_us_,
-        .source = PlayoutClockSource::ALSA_HTIMESTAMP,
-        .quality = PlayoutClockQuality::BOUNDED,
+        .error_bound_us = -1,
+        .source = PlayoutClockSource::ESTIMATED,
+        .quality = PlayoutClockQuality::ESTIMATED,
         .underrun = underrun,
     });
     emit_if_present(observation);

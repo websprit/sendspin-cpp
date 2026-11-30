@@ -112,6 +112,29 @@ void apply_channel_role_in_place(uint8_t* pcm_data, size_t frame_count, uint8_t 
     }
 }
 
+bool upconvert_le_pcm_to_s32(const uint8_t* src, size_t src_bytes_per_sample, uint8_t* dst_s32,
+                             size_t sample_count) {
+    if (src == nullptr || dst_s32 == nullptr ||
+        (src_bytes_per_sample != 2U && src_bytes_per_sample != 3U && src_bytes_per_sample != 4U)) {
+        return false;
+    }
+    if (sample_count == 0U) {
+        return true;
+    }
+    if (src_bytes_per_sample == 4U) {
+        if (src != dst_s32) {
+            std::memcpy(dst_s32, src, sample_count * 4U);
+        }
+        return true;
+    }
+    for (size_t i = 0; i < sample_count; ++i) {
+        const int32_t q31 = unpack_audio_sample_to_q31(src + i * src_bytes_per_sample,
+                                                       src_bytes_per_sample);
+        pack_q31_as_audio_sample(q31, dst_s32 + i * 4U, 4U);
+    }
+    return true;
+}
+
 float volume_to_amplitude(uint8_t volume) {
     if (volume == 0U) {
         return 0.0f;

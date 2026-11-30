@@ -153,5 +153,24 @@ TEST(QueuedPlayoutTrackerTest, IgnoresStaleSnapshotsAndSurfacesUnderrun) {
     EXPECT_TRUE(underrun->underrun);
 }
 
+TEST(PlayoutClockDomainAlignmentTest, TranslatesMonotonicTimestampToRawDomain) {
+    // CLOCK_MONOTONIC is 45 seconds ahead of CLOCK_MONOTONIC_RAW; htimestamp was captured 1200 us ago.
+    const int64_t raw_now = INT64_C(500'000'000);
+    const int64_t mono_now = raw_now + INT64_C(45'000'000);
+    const int64_t sample_mono = mono_now - INT64_C(1'200);
+
+    const auto aligned = align_clock_domain_timestamp_us(sample_mono, mono_now, raw_now);
+    ASSERT_TRUE(aligned.has_value());
+    EXPECT_EQ(*aligned, raw_now - INT64_C(1'200));
+}
+
+TEST(PlayoutClockDomainAlignmentTest, RejectsZeroOrWrongEpochTimestamps) {
+    const int64_t raw_now = INT64_C(500'000'000);
+    EXPECT_FALSE(align_clock_domain_timestamp_us(0, raw_now, raw_now).has_value());
+    // Realtime Unix epoch (~2026) passed where monotonic uptime was expected must be rejected.
+    const int64_t unix_epoch_us = INT64_C(1'796'000'000'000'000);
+    EXPECT_FALSE(align_clock_domain_timestamp_us(unix_epoch_us, raw_now, raw_now).has_value());
+}
+
 }  // namespace
 }  // namespace sendspin

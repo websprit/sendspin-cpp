@@ -47,6 +47,14 @@ std::optional<ChannelRole> channel_role_from_string(const std::string& str);
 void apply_channel_role_in_place(uint8_t* pcm_data, size_t frame_count, uint8_t channels,
                                  size_t bytes_per_sample, ChannelRole role);
 
+/// @brief Upconverts packed signed little-endian PCM samples (16-bit S16_LE or 24-bit S24_3LE)
+/// to 32-bit signed little-endian S32_LE in a caller-provided buffer (zero heap allocation).
+/// Useful on embedded I2S/TDM/RKStudio ALSA outputs that only accept 32-bit hardware frames.
+/// @return true on success, false if arguments or src_bytes_per_sample (expected 2, 3, or 4) are
+/// invalid.
+bool upconvert_le_pcm_to_s32(const uint8_t* src, size_t src_bytes_per_sample, uint8_t* dst_s32,
+                             size_t sample_count);
+
 /// @brief Maps UI volume (0..100) to linear amplitude via perceptual curve (vol / 100)^1.5.
 float volume_to_amplitude(uint8_t volume);
 

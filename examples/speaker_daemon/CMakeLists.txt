@@ -2,6 +2,9 @@ add_executable(sendspin_speaker main.cpp)
 target_link_libraries(sendspin_speaker PRIVATE sendspin)
 target_compile_features(sendspin_speaker PRIVATE cxx_std_20)
 target_compile_options(sendspin_speaker PRIVATE -Wall -Wextra)
+if(ENABLE_WERROR)
+    target_compile_options(sendspin_speaker PRIVATE -Werror)
+endif()
 
 # Optional PortAudio support for live audible monitoring on macOS/Linux.
 # Virtual paced DAC sink is always compiled in for deterministic headless E2E sync verification.

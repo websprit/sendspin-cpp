@@ -138,6 +138,30 @@ TEST(UdpTimeSyncFilterTest, ReanchorsBaselineAfterSustainedLatencyShift) {
     EXPECT_EQ(filter.min_rtt_us(), 15000LL);
 }
 
+TEST(UdpTimeSyncFilterTest, ReAnchorSelectsLowestRttCandidateInsteadOfPeakSpike) {
+    UdpTimeSyncFilterConfig cfg;
+    cfg.min_baseline_samples = 3;
+    cfg.outlier_margin_us = 8000;
+    cfg.max_consecutive_outliers = 4;
+    UdpTimeSyncFilter filter(cfg);
+
+    // Establish 2 ms baseline (offset = 0).
+    for (int i = 0; i < 3; ++i) {
+        ASSERT_TRUE(filter.process_timestamps(10000, 11000, 11020, 12020).has_value());
+    }
+
+    // Storm packets: 35 ms asymmetric, 13 ms least-congested, 28 ms asymmetric, 42 ms peak spike.
+    EXPECT_FALSE(filter.process_timestamps(20000, 21000, 21020, 55020).has_value());  // RTT 35ms
+    EXPECT_FALSE(filter.process_timestamps(30000, 36500, 36520, 43020).has_value());  // RTT 13ms, offset 0
+    EXPECT_FALSE(filter.process_timestamps(40000, 41000, 41020, 68020).has_value());  // RTT 28ms
+    auto chosen = filter.process_timestamps(50000, 51000, 51020, 92020);              // RTT 42ms peak
+    ASSERT_TRUE(chosen.has_value());
+    // Must pick the 13 ms cleanest candidate rather than admitting the 42 ms peak spike.
+    EXPECT_EQ(chosen->rtt_us, 13000LL);
+    EXPECT_EQ(chosen->offset_us, 0LL);
+    EXPECT_EQ(filter.min_rtt_us(), 13000LL);
+}
+
 TEST(UdpTimeSyncFilterTest, UltraLowRttDoesNotCauseKalmanForgettingDivergence) {
     // Regression test for Linux loopback / wired LAN where RTT is 2-6 us:
     // without a measurement error floor, normal +/-15 us OS scheduling jitter exceeds

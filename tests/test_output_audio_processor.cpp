@@ -234,3 +234,49 @@ TEST(PlayerRoleDuckingAndChannelRoleTest, ThreadSafeSettersAndCommandAdvertising
     player.set_ducking(false);
     EXPECT_FALSE(player.is_ducking());
 }
+
+TEST(OutputAudioProcessorTest, UpconvertsS16AndS24LeToS32LeAccurately) {
+    // S16_LE samples: 0, +1, -1, +32767, -32768
+    const std::array<int16_t, 5> s16 = {0, 1, -1, 32767, -32768};
+    std::array<uint8_t, 10> s16_bytes{};
+    for (size_t i = 0; i < s16.size(); ++i) {
+        const auto u = static_cast<uint16_t>(s16[i]);
+        s16_bytes[i * 2] = static_cast<uint8_t>(u & 0xFFU);
+        s16_bytes[i * 2 + 1] = static_cast<uint8_t>((u >> 8U) & 0xFFU);
+    }
+    std::array<uint8_t, 20> s32_bytes{};
+    ASSERT_TRUE(upconvert_le_pcm_to_s32(s16_bytes.data(), 2, s32_bytes.data(), s16.size()));
+    const std::array<int32_t, 5> expected_from_s16 = {
+        0,
+        1 << 16,
+        static_cast<int32_t>(0xFFFF0000U),
+        32767 << 16,
+        static_cast<int32_t>(0x80000000U),
+    };
+    for (size_t i = 0; i < expected_from_s16.size(); ++i) {
+        const int32_t got = static_cast<int32_t>(
+            static_cast<uint32_t>(s32_bytes[i * 4]) |
+            (static_cast<uint32_t>(s32_bytes[i * 4 + 1]) << 8U) |
+            (static_cast<uint32_t>(s32_bytes[i * 4 + 2]) << 16U) |
+            (static_cast<uint32_t>(s32_bytes[i * 4 + 3]) << 24U));
+        EXPECT_EQ(got, expected_from_s16[i]);
+    }
+
+    // S24_3LE samples: +0x123456, -1 (0xFFFFFF)
+    const std::array<uint8_t, 6> s24_bytes = {0x56, 0x34, 0x12, 0xFF, 0xFF, 0xFF};
+    std::array<uint8_t, 8> s32_from_s24{};
+    ASSERT_TRUE(upconvert_le_pcm_to_s32(s24_bytes.data(), 3, s32_from_s24.data(), 2));
+    const int32_t got0 = static_cast<int32_t>(
+        static_cast<uint32_t>(s32_from_s24[0]) | (static_cast<uint32_t>(s32_from_s24[1]) << 8U) |
+        (static_cast<uint32_t>(s32_from_s24[2]) << 16U) |
+        (static_cast<uint32_t>(s32_from_s24[3]) << 24U));
+    const int32_t got1 = static_cast<int32_t>(
+        static_cast<uint32_t>(s32_from_s24[4]) | (static_cast<uint32_t>(s32_from_s24[5]) << 8U) |
+        (static_cast<uint32_t>(s32_from_s24[6]) << 16U) |
+        (static_cast<uint32_t>(s32_from_s24[7]) << 24U));
+    EXPECT_EQ(got0, 0x12345600);
+    EXPECT_EQ(got1, static_cast<int32_t>(0xFFFFFF00U));
+
+    EXPECT_FALSE(upconvert_le_pcm_to_s32(s16_bytes.data(), 1, s32_bytes.data(), 1));
+    EXPECT_FALSE(upconvert_le_pcm_to_s32(nullptr, 2, s32_bytes.data(), 1));
+}

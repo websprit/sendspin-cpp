@@ -14,6 +14,25 @@
 
 namespace sendspin {
 
+/// @brief Clock domain negotiated on an ALSA PCM handle for htimestamp reporting.
+enum class AlsaTimestampDomain : uint8_t {
+    UNKNOWN = 0,        // Monotonic htimestamp unavailable or not configured
+    MONOTONIC_RAW = 1,  // Native CLOCK_MONOTONIC_RAW (exact match with sendspin::monotonic_time_us)
+    MONOTONIC = 2,      // Fallback CLOCK_MONOTONIC (bracket-translated to CLOCK_MONOTONIC_RAW)
+};
+
+inline const char* alsa_timestamp_domain_to_cstr(AlsaTimestampDomain domain) {
+    switch (domain) {
+        case AlsaTimestampDomain::MONOTONIC_RAW:
+            return "MONOTONIC_RAW";
+        case AlsaTimestampDomain::MONOTONIC:
+            return "MONOTONIC";
+        case AlsaTimestampDomain::UNKNOWN:
+        default:
+            return "FALLBACK_ESTIMATED";
+    }
+}
+
 /// @brief Linux ALSA timing adapter for PlayerRole::notify_playout_observed().
 ///
 /// The adapter does not own the PCM device. The application opens and configures `snd_pcm_t`,
@@ -38,8 +57,12 @@ public:
     AlsaPlayoutAdapter& operator=(const AlsaPlayoutAdapter&) = delete;
 
     /// @brief Enables ALSA monotonic hardware timestamps on an already configured PCM handle.
+    /// Prefers SND_PCM_TSTAMP_TYPE_MONOTONIC_RAW and falls back to SND_PCM_TSTAMP_TYPE_MONOTONIC.
     /// @return 0 on success, otherwise a negative ALSA error code.
     int configure_monotonic_timestamps();
+
+    /// @brief Returns the active timestamp clock domain negotiated on the ALSA handle.
+    AlsaTimestampDomain timestamp_domain() const;
 
     /// @brief Clears queued counters after stream start, seek, clear, or restart.
     void reset(uint32_t generation);
@@ -66,6 +89,7 @@ private:
     ObservationCallback on_observation_{};
     QueuedPlayoutTracker tracker_{};
     uint32_t generation_{};
+    AlsaTimestampDomain timestamp_domain_{AlsaTimestampDomain::UNKNOWN};
 };
 
 }  // namespace sendspin
