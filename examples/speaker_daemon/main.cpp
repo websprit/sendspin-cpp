@@ -28,7 +28,6 @@
 #ifdef __linux__
 #include <pthread.h>
 #include <sched.h>
-#include <sys/mman.h>
 #endif
 
 #include <algorithm>
@@ -99,6 +98,7 @@ struct SpeakerOptions {
     double clock_drift_ppm{0.0};
     uint32_t period_frames{768};
     uint32_t period_count{4};
+    uint32_t audio_buffer_kb{0};  // 0 = auto (384 KiB for opus, 1000 KiB for pcm/flac)
     int rt_priority{0};
     bool auto_reconnect{false};
     bool enable_udp_sync{true};
@@ -133,6 +133,7 @@ void print_usage(const char* prog) {
             "  --clock-drift-ppm PPM        Simulated DAC crystal drift in ppm (virtual sink)\n"
             "  --period-frames N            Audio period in frames (default: 768 = 16ms@48k)\n"
             "  --periods N                  Audio ring period count (default: 4 = 64ms@48k)\n"
+            "  --audio-buffer-kb KB         Encoded audio ring buffer in KiB (default: 0=auto: 384 opus, 1000 pcm/flac)\n"
             "  --rt-priority PRIO           Linux SCHED_FIFO priority 1..99 for audio thread (default: 0)\n"
             "  --reconnect                  Auto-reconnect with backoff if the NAS server disconnects\n"
             "  --software-volume            Enable (vol/100)^1.5 software volume + 10ms ramp\n"
@@ -687,6 +688,7 @@ std::string json_escape(const std::string& s) {
     return out;
 }
 
+#ifdef SENDSPIN_HAS_ALSA
 void apply_realtime_audio_priority(int rt_priority) {
     if (rt_priority <= 0) {
         return;
@@ -710,7 +712,6 @@ void apply_realtime_audio_priority(int rt_priority) {
 #endif
 }
 
-#ifdef SENDSPIN_HAS_ALSA
 const char* alsa_format_name(snd_pcm_format_t fmt) {
     switch (fmt) {
         case SND_PCM_FORMAT_S16_LE:
@@ -731,13 +732,9 @@ int run_alsa_probe(const std::string& device, uint32_t period_frames, uint32_t p
     printf("device           : %s\n", device.c_str());
 
     if (rt_priority > 0) {
-#ifdef __linux__
-        if (mlockall(MCL_CURRENT | MCL_FUTURE) == 0) {
-            printf("mlockall         : OK\n");
-        } else {
-            printf("mlockall         : UNAVAILABLE (%s)\n", std::strerror(errno));
-        }
-#endif
+        // Note: intentionally do NOT call mlockall(MCL_CURRENT | MCL_FUTURE) on embedded Linux
+        // (e.g. 128 MB RK3308 without swap), as it faults & pins every pthread's 8 MiB default
+        // stack (~50+ MiB RSS). Promoting only the audio thread to SCHED_FIFO avoids OOM.
         apply_realtime_audio_priority(rt_priority);
     }
 
@@ -1156,6 +1153,7 @@ int main(int argc, char* argv[]) {
         {"initial-volume", required_argument, nullptr, 23},
         {"alsa-format", required_argument, nullptr, 24},
         {"probe-alsa", required_argument, nullptr, 25},
+        {"audio-buffer-kb", required_argument, nullptr, 26},
         {"help", no_argument, nullptr, 'h'},
         {nullptr, 0, nullptr, 0},
     };
@@ -1270,6 +1268,9 @@ int main(int argc, char* argv[]) {
                 opts.probe_alsa = true;
                 opts.probe_alsa_device = optarg;
                 break;
+            case 26:
+                opts.audio_buffer_kb = static_cast<uint32_t>(std::strtoul(optarg, nullptr, 10));
+                break;
             case 'h':
             default:
                 print_usage(argv[0]);
@@ -1293,17 +1294,11 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-#ifdef __linux__
-    if (opts.rt_priority > 0) {
-        if (mlockall(MCL_CURRENT | MCL_FUTURE) != 0) {
-            fprintf(stderr, "[rt] mlockall skipped (%s)\n", std::strerror(errno));
-        }
-    }
-#else
-    if (opts.rt_priority > 0) {
-        apply_realtime_audio_priority(opts.rt_priority);
-    }
-#endif
+    // Note: intentionally do NOT call mlockall(MCL_CURRENT | MCL_FUTURE) on Linux.
+    // On swapless embedded targets like 128 MB RK3308, mlockall faults & pins every pthread's
+    // default 8 MiB virtual stack (~50+ MiB RSS across 6-7 threads), risking OOM. Real-time
+    // SCHED_FIFO priority is applied exclusively to the audio output thread inside AlsaSink.
+    (void)opts.rt_priority;
 
     SendspinClient::set_log_level(opts.log_level);
 
@@ -1340,6 +1335,15 @@ int main(int argc, char* argv[]) {
             {SendspinCodecFormat::PCM, 2, 48000, 24},
         };
     }
+    uint32_t resolved_audio_buffer_kb = 1000U;
+    if (opts.audio_buffer_kb > 0) {
+        resolved_audio_buffer_kb = std::clamp<uint32_t>(opts.audio_buffer_kb, 64U, 4096U);
+    } else if (opts.preferred_codec == "opus") {
+        // 384 KiB holds >12 s of 192 kbps Opus (advertises 307 KiB) while still covering >1000 ms
+        // of 48 kHz 24-bit PCM fallback, saving ~600 KiB RAM vs the 1 MB library default.
+        resolved_audio_buffer_kb = 384U;
+    }
+    player_cfg.audio_buffer_capacity = static_cast<size_t>(resolved_audio_buffer_kb) * 1024U;
     player_cfg.initial_channel_role = opts.initial_channel_role;
     player_cfg.enable_software_volume = opts.enable_software_volume;
     player_cfg.advertise_channel_role_command = true;
@@ -1596,10 +1600,10 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    fprintf(stderr, "[%s] connecting to %s (role=%s, drift=%.1f ppm, sink=%s)\n",
+    fprintf(stderr, "[%s] connecting to %s (role=%s, drift=%.1f ppm, sink=%s, buf=%uKiB)\n",
             opts.client_id.c_str(), opts.url.c_str(),
             channel_role_to_cstr(opts.initial_channel_role), opts.clock_drift_ppm,
-            opts.sink_mode.c_str());
+            opts.sink_mode.c_str(), resolved_audio_buffer_kb);
     client->connect_to(opts.url);
 
     // Out-of-band UDP 4-timestamp sync client, started automatically once server/hello advertises

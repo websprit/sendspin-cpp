@@ -21,6 +21,7 @@ ExecStart=/bin/sh -ec '\
     --alsa-format "${ALSA_FORMAT:-auto}" \
     --period-frames "${PERIOD_FRAMES:-768}" \
     --periods "${PERIODS:-4}" \
+    --audio-buffer-kb "${AUDIO_BUFFER_KB:-0}" \
     --rt-priority "${RT_PRIORITY:-65}" \
     --initial-volume "${INITIAL_VOLUME:-85}" \
     --udp-heartbeat-interval-ms "${UDP_HEARTBEAT_INTERVAL_MS:-500}" \
@@ -31,10 +32,11 @@ ExecStart=/bin/sh -ec '\
 Restart=always
 RestartSec=2
 
-# Allow the audio thread to acquire SCHED_FIFO + mlockall() while keeping
-# network/control threads on normal scheduling so system watchdogs never starve.
+# Allow the audio thread to acquire SCHED_FIFO while keeping network/control threads on normal
+# scheduling so system watchdogs never starve. Bound per-thread stack size and do NOT mlockall
+# on 128 MB swapless RK3308.
 LimitRTPRIO=99
-LimitMEMLOCK=infinity
+LimitSTACK=524288
 LimitNOFILE=4096
 
 [Install]

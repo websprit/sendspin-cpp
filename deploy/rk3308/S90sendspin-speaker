@@ -26,9 +26,10 @@ start() {
         return 1
     fi
 
-    # Enable RT priority and memory locking for the audio output thread
+    # Enable RT priority for the audio output thread and bound default pthread stack to 512 KiB
+    # (do NOT set ulimit -l / mlockall on 128 MB swapless RK3308).
     ulimit -r 99 2>/dev/null || true
-    ulimit -l unlimited 2>/dev/null || true
+    ulimit -s 512 2>/dev/null || true
 
     VOL_FLAG=""
     if [ "${SOFTWARE_VOLUME:-1}" = "1" ]; then
@@ -49,6 +50,7 @@ start() {
         --alsa-format "${ALSA_FORMAT:-auto}" \
         --period-frames "${PERIOD_FRAMES:-768}" \
         --periods "${PERIODS:-4}" \
+        --audio-buffer-kb "${AUDIO_BUFFER_KB:-0}" \
         --rt-priority "${RT_PRIORITY:-65}" \
         --initial-volume "${INITIAL_VOLUME:-85}" \
         --udp-heartbeat-interval-ms "${UDP_HEARTBEAT_INTERVAL_MS:-500}" \
