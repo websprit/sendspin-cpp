@@ -210,6 +210,13 @@ else()
         add_subdirectory(examples/speaker_daemon)
     endif()
 
+    option(SENDSPIN_BUILD_MASTER_RELAY
+           "Build experimental standalone speaker master relay (no-NAS peer pairing)"
+           OFF)
+    if(SENDSPIN_BUILD_MASTER_RELAY AND SENDSPIN_ENABLE_PLAYER)
+        add_subdirectory(examples/master_relay)
+    endif()
+
     if(BUILD_EXAMPLES)
         add_subdirectory(examples/basic_client)
         add_subdirectory(examples/tui_client)

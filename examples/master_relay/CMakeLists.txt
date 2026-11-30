@@ -1,0 +1,7 @@
+add_executable(sendspin_master_relay main.cpp)
+target_link_libraries(sendspin_master_relay PRIVATE sendspin)
+target_compile_features(sendspin_master_relay PRIVATE cxx_std_20)
+target_compile_options(sendspin_master_relay PRIVATE -Wall -Wextra)
+if(ENABLE_WERROR)
+    target_compile_options(sendspin_master_relay PRIVATE -Werror)
+endif()
