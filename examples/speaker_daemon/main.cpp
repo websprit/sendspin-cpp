@@ -11,6 +11,7 @@
 /// (768-frame period x 4 = 64 ms matching RK3308 RKStudio) for sub-millisecond multi-process
 /// synchronization measurement.
 
+#include "mdns_discover.h"
 #include "sendspin/client.h"
 #include "sendspin/output_audio_processor.h"
 #include "sendspin/player_role.h"
@@ -84,6 +85,8 @@ struct SpeakerEvent {
 
 struct SpeakerOptions {
     std::string url{};
+    bool discover_mdns{false};
+    std::string server_name_filter{};
     std::string client_id{"sendspin-speaker"};
     std::string name{"Sendspin Speaker"};
     uint16_t listen_port{0};
@@ -93,6 +96,7 @@ struct SpeakerOptions {
     std::string sink_mode{"virtual"};
     std::string alsa_device{"default"};
     std::string alsa_format{"auto"};
+    double alsa_idle_close_sec{5.0};
     bool probe_alsa{false};
     std::string probe_alsa_device{};
     double clock_drift_ppm{0.0};
@@ -101,10 +105,12 @@ struct SpeakerOptions {
     uint32_t audio_buffer_kb{0};  // 0 = auto (384 KiB for opus, 1000 KiB for pcm/flac)
     int rt_priority{0};
     bool auto_reconnect{false};
+    bool declick_enabled{true};
     bool enable_udp_sync{true};
     uint16_t udp_sync_port_override{0};
     uint32_t udp_heartbeat_interval_ms{500};
     uint32_t udp_heartbeat_timeout_ms{3000};
+    uint32_t udp_stale_timeouts{3};
     bool enable_software_volume{false};
     double duration_sec{0.0};
     bool has_duck_window{false};
@@ -117,9 +123,11 @@ struct SpeakerOptions {
 
 void print_usage(const char* prog) {
     fprintf(stderr,
-            "Usage: %s --url ws://HOST:PORT/sendspin [options]\n"
+            "Usage: %s --url ws://HOST:PORT/sendspin|auto [options]\n"
             "Options:\n"
-            "  --url URL                    WebSocket server URL to connect to\n"
+            "  --url URL                    WebSocket server URL, or 'auto' for zero-dep mDNS discovery\n"
+            "  --discover                   Enable zero-dependency mDNS discovery for _sendspin-server._tcp.local\n"
+            "  --server-name SUBSTR         Filter mDNS discovered servers by name/host substring\n"
             "  --client-id ID               Unique client_id (default: sendspin-speaker)\n"
             "  --name NAME                  Friendly speaker name\n"
             "  --listen-port PORT           Local WS listen port (default: 18928)\n"
@@ -129,18 +137,21 @@ void print_usage(const char* prog) {
             "  --sink MODE                  Audio output: virtual|portaudio|alsa (default: virtual)\n"
             "  --alsa-device DEV            ALSA PCM device for --sink alsa (default: default)\n"
             "  --alsa-format FMT            ALSA format: auto|s16|s24_3le|s32 (default: auto; upconverts to s32 if needed)\n"
+            "  --alsa-idle-close-sec SEC    Hold ALSA open after stream/end for seamless tracks (default: 5.0; 0=immediate)\n"
             "  --probe-alsa DEV             Probe Linux ALSA device formats/periods/htimestamp/RT and exit\n"
             "  --clock-drift-ppm PPM        Simulated DAC crystal drift in ppm (virtual sink)\n"
             "  --period-frames N            Audio period in frames (default: 768 = 16ms@48k)\n"
             "  --periods N                  Audio ring period count (default: 4 = 64ms@48k)\n"
             "  --audio-buffer-kb KB         Encoded audio ring buffer in KiB (default: 0=auto: 384 opus, 1000 pcm/flac)\n"
             "  --rt-priority PRIO           Linux SCHED_FIFO priority 1..99 for audio thread (default: 0)\n"
+            "  --no-declick                 Disable 10ms micro fade-in on stream start/seek/hard-sync\n"
             "  --reconnect                  Auto-reconnect with backoff if the NAS server disconnects\n"
             "  --software-volume            Enable (vol/100)^1.5 software volume + 10ms ramp\n"
             "  --no-udp-sync                Disable out-of-band UDP 4-timestamp sync client\n"
             "  --udp-sync-port-override P   Route UDP sync traffic to local proxy port P\n"
             "  --udp-heartbeat-interval-ms  UDP sync heartbeat interval in ms (default: 500)\n"
             "  --udp-heartbeat-timeout-ms   UDP sync heartbeat timeout in ms (default: 3000)\n"
+            "  --udp-stale-timeouts N       Consecutive UDP timeouts to force WS reconnect (default: 3; 0=off)\n"
             "  --duration-sec SEC           Auto-exit after SEC seconds (0 = run until signal)\n"
             "  --duck-window S:E:DB         Trigger local ducking between S and E sec at DB dB\n"
             "  --stats-json PATH            Write structured E2E telemetry JSON on exit\n"
@@ -864,13 +875,15 @@ int run_alsa_probe(const std::string& device, uint32_t period_frames, uint32_t p
 class AlsaSink {
 public:
     AlsaSink(PlayerRole& player, std::string device, std::string format_mode,
-             uint32_t period_frames, uint32_t period_count, int rt_priority)
+             uint32_t period_frames, uint32_t period_count, int rt_priority,
+             double idle_close_sec = 5.0)
         : player_(player),
           device_(std::move(device)),
           format_mode_(std::move(format_mode)),
           period_frames_(period_frames == 0 ? 768U : period_frames),
           period_count_(period_count < 2 ? 4U : period_count),
-          rt_priority_(rt_priority) {}
+          rt_priority_(rt_priority),
+          idle_close_sec_(idle_close_sec < 0.0 ? 0.0 : idle_close_sec) {}
 
     ~AlsaSink() {
         this->stop();
@@ -878,12 +891,40 @@ public:
 
     bool configure(uint32_t sample_rate, uint8_t channels, uint8_t bit_depth) {
         std::lock_guard<std::mutex> lock(this->mu_);
-        this->close_locked();
-
         const uint32_t rate = sample_rate == 0 ? 48000U : sample_rate;
         const uint8_t ch = channels == 0 ? 2U : channels;
         const uint8_t bits = bit_depth == 0 ? 16U : bit_depth;
         const size_t input_bps = (bits == 24) ? 3U : ((bits == 32) ? 4U : 2U);
+
+        // Seamless track transition: reuse already-open ALSA device when stream geometry matches
+        // to avoid toggling the amplifier PA mute pin (eliminating pop/click on track changes).
+        if (this->pcm_ != nullptr && this->adapter_ && rate == this->opened_rate_ &&
+            ch == this->opened_channels_ && input_bps == this->opened_input_bps_) {
+            this->idle_close_pending_ = false;
+            const snd_pcm_state_t st = snd_pcm_state(this->pcm_);
+            if (st != SND_PCM_STATE_PREPARED && st != SND_PCM_STATE_RUNNING) {
+                const int prc = snd_pcm_prepare(this->pcm_);
+                if (prc < 0) {
+                    fprintf(stderr, "[alsa] reuse prepare failed on '%s' (%s); reopening\n",
+                            this->device_.c_str(), snd_strerror(prc));
+                    this->close_locked();
+                } else {
+                    this->adapter_->reset(this->player_.playout_generation());
+                    fprintf(stderr,
+                            "[alsa] reusing open '%s' (%uHz %uch %u-bit) for seamless transition\n",
+                            this->device_.c_str(), rate, ch, bits);
+                    return true;
+                }
+            } else {
+                this->adapter_->reset(this->player_.playout_generation());
+                fprintf(stderr,
+                        "[alsa] reusing open '%s' (%uHz %uch %u-bit) for seamless transition\n",
+                        this->device_.c_str(), rate, ch, bits);
+                return true;
+            }
+        }
+
+        this->close_locked();
 
         std::vector<std::pair<snd_pcm_format_t, size_t>> candidates;
         if (this->format_mode_ == "s32") {
@@ -1025,6 +1066,10 @@ public:
             return false;
         }
 
+        this->opened_rate_ = actual_rate;
+        this->opened_channels_ = ch;
+        this->opened_input_bps_ = input_bps;
+        this->idle_close_pending_ = false;
         fprintf(stderr,
                 "[alsa] opened '%s': %uHz %uch %u-bit -> %s%s period=%lu buffer=%lu start_threshold=%lu tstamp=%s\n",
                 this->device_.c_str(), actual_rate, ch, bits, alsa_format_name(chosen_format),
@@ -1069,6 +1114,40 @@ public:
         return static_cast<size_t>(written) * this->input_bytes_per_frame_;
     }
 
+    /// @brief Graceful stream end: drain trailing hardware frames cleanly and hold ALSA open for
+    /// idle_close_sec_ so consecutive tracks avoid PA mute-pin pop/click.
+    void end_stream() {
+        std::lock_guard<std::mutex> lock(this->mu_);
+        if (this->pcm_ == nullptr) {
+            return;
+        }
+        if (snd_pcm_state(this->pcm_) == SND_PCM_STATE_RUNNING) {
+            (void)snd_pcm_drain(this->pcm_);
+        }
+        if (this->idle_close_sec_ <= 0.0) {
+            this->close_locked();
+            return;
+        }
+        this->idle_close_pending_ = true;
+        this->idle_since_ = std::chrono::steady_clock::now();
+    }
+
+    /// @brief Releases ALSA hardware once idle timeout expires after stream/end.
+    void poll_idle_close() {
+        std::lock_guard<std::mutex> lock(this->mu_);
+        if (!this->idle_close_pending_ || this->pcm_ == nullptr) {
+            return;
+        }
+        const double idle_sec =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - this->idle_since_)
+                .count();
+        if (idle_sec >= this->idle_close_sec_) {
+            fprintf(stderr, "[alsa] releasing '%s' after %.1fs idle\n", this->device_.c_str(),
+                    idle_sec);
+            this->close_locked();
+        }
+    }
+
     void stop() {
         std::lock_guard<std::mutex> lock(this->mu_);
         this->close_locked();
@@ -1094,6 +1173,10 @@ private:
             snd_pcm_close(this->pcm_);
             this->pcm_ = nullptr;
         }
+        this->opened_rate_ = 0;
+        this->opened_channels_ = 0;
+        this->opened_input_bps_ = 0;
+        this->idle_close_pending_ = false;
     }
 
     PlayerRole& player_;
@@ -1102,9 +1185,15 @@ private:
     uint32_t period_frames_{768};
     uint32_t period_count_{4};
     int rt_priority_{0};
+    double idle_close_sec_{5.0};
     std::mutex mu_;
     snd_pcm_t* pcm_{nullptr};
     std::unique_ptr<AlsaPlayoutAdapter> adapter_{};
+    uint32_t opened_rate_{0};
+    uint8_t opened_channels_{0};
+    size_t opened_input_bps_{0};
+    bool idle_close_pending_{false};
+    std::chrono::steady_clock::time_point idle_since_{};
     uint8_t channels_{2};
     size_t input_bytes_per_sample_{2};
     size_t input_bytes_per_frame_{4};
@@ -1154,6 +1243,11 @@ int main(int argc, char* argv[]) {
         {"alsa-format", required_argument, nullptr, 24},
         {"probe-alsa", required_argument, nullptr, 25},
         {"audio-buffer-kb", required_argument, nullptr, 26},
+        {"alsa-idle-close-sec", required_argument, nullptr, 27},
+        {"no-declick", no_argument, nullptr, 28},
+        {"discover", no_argument, nullptr, 29},
+        {"server-name", required_argument, nullptr, 30},
+        {"udp-stale-timeouts", required_argument, nullptr, 31},
         {"help", no_argument, nullptr, 'h'},
         {nullptr, 0, nullptr, 0},
     };
@@ -1271,6 +1365,21 @@ int main(int argc, char* argv[]) {
             case 26:
                 opts.audio_buffer_kb = static_cast<uint32_t>(std::strtoul(optarg, nullptr, 10));
                 break;
+            case 27:
+                opts.alsa_idle_close_sec = std::strtod(optarg, nullptr);
+                break;
+            case 28:
+                opts.declick_enabled = false;
+                break;
+            case 29:
+                opts.discover_mdns = true;
+                break;
+            case 30:
+                opts.server_name_filter = optarg;
+                break;
+            case 31:
+                opts.udp_stale_timeouts = static_cast<uint32_t>(std::strtoul(optarg, nullptr, 10));
+                break;
             case 'h':
             default:
                 print_usage(argv[0]);
@@ -1288,8 +1397,12 @@ int main(int argc, char* argv[]) {
 #endif
     }
 
-    if (opts.url.empty()) {
-        fprintf(stderr, "Error: --url is required\n");
+    if (opts.url == "auto") {
+        opts.discover_mdns = true;
+        opts.url.clear();
+    }
+    if (opts.url.empty() && !opts.discover_mdns) {
+        fprintf(stderr, "Error: specify --url ws://HOST:PORT/sendspin (or --url auto / --discover)\n");
         print_usage(argv[0]);
         return 1;
     }
@@ -1346,6 +1459,7 @@ int main(int argc, char* argv[]) {
     player_cfg.audio_buffer_capacity = static_cast<size_t>(resolved_audio_buffer_kb) * 1024U;
     player_cfg.initial_channel_role = opts.initial_channel_role;
     player_cfg.enable_software_volume = opts.enable_software_volume;
+    player_cfg.declick_on_discontinuity = opts.declick_enabled;
     player_cfg.advertise_channel_role_command = true;
     player_cfg.adaptive_clock = AdaptiveAudioClockConfig::stereo_pair_profile();
 
@@ -1379,7 +1493,7 @@ int main(int argc, char* argv[]) {
 #endif
 #ifdef SENDSPIN_HAS_ALSA
     AlsaSink alsa_sink(player, opts.alsa_device, opts.alsa_format, opts.period_frames,
-                       opts.period_count, opts.rt_priority);
+                       opts.period_count, opts.rt_priority, opts.alsa_idle_close_sec);
 #else
     if (use_alsa) {
         fprintf(stderr, "Error: Linux ALSA backend not compiled in on this platform\n");
@@ -1390,6 +1504,7 @@ int main(int argc, char* argv[]) {
     std::atomic<uint64_t> role_changes{0};
     std::atomic<uint64_t> stream_starts{0};
     std::atomic<uint64_t> stream_ends{0};
+    std::atomic<bool> stream_active{false};
     std::atomic<uint64_t> volume_changes{0};
     std::atomic<uint64_t> mute_changes{0};
     std::atomic<float> last_sync_error_us{0.0f};
@@ -1419,6 +1534,7 @@ int main(int argc, char* argv[]) {
         std::atomic<uint64_t>& role_changes;
         std::atomic<uint64_t>& stream_starts;
         std::atomic<uint64_t>& stream_ends;
+        std::atomic<bool>& stream_active;
         std::atomic<uint64_t>& volume_changes;
         std::atomic<uint64_t>& mute_changes;
         bool collect_telemetry;
@@ -1433,9 +1549,9 @@ int main(int argc, char* argv[]) {
                              AlsaSink& al,
 #endif
                              std::atomic<uint64_t>& rc, std::atomic<uint64_t>& ss,
-                             std::atomic<uint64_t>& se, std::atomic<uint64_t>& vc,
-                             std::atomic<uint64_t>& mc, bool collect_tel, std::mutex& em,
-                             std::vector<SpeakerEvent>& ev)
+                             std::atomic<uint64_t>& se, std::atomic<bool>& sa,
+                             std::atomic<uint64_t>& vc, std::atomic<uint64_t>& mc,
+                             bool collect_tel, std::mutex& em, std::vector<SpeakerEvent>& ev)
             : player(p),
               virtual_sink(vs),
               use_portaudio(use_pa),
@@ -1450,6 +1566,7 @@ int main(int argc, char* argv[]) {
               role_changes(rc),
               stream_starts(ss),
               stream_ends(se),
+              stream_active(sa),
               volume_changes(vc),
               mute_changes(mc),
               collect_telemetry(collect_tel),
@@ -1480,6 +1597,7 @@ int main(int argc, char* argv[]) {
 
         void on_stream_start() override {
             stream_starts.fetch_add(1, std::memory_order_relaxed);
+            stream_active.store(true, std::memory_order_relaxed);
             const auto& params = player.get_current_stream_params();
             const uint32_t rate = params.sample_rate.value_or(48000U);
             const uint8_t ch = params.channels.value_or(2U);
@@ -1509,11 +1627,12 @@ int main(int argc, char* argv[]) {
 
         void on_stream_end() override {
             stream_ends.fetch_add(1, std::memory_order_relaxed);
+            stream_active.store(false, std::memory_order_relaxed);
             add_event("stream_end", "");
             fprintf(stderr, "[speaker] stream/end\n");
 #ifdef SENDSPIN_HAS_ALSA
             if (use_alsa) {
-                alsa_sink.stop();
+                alsa_sink.end_stream();
                 return;
             }
 #endif
@@ -1582,6 +1701,7 @@ int main(int argc, char* argv[]) {
         role_changes,
         stream_starts,
         stream_ends,
+        stream_active,
         volume_changes,
         mute_changes,
         collect_telemetry,
@@ -1600,11 +1720,34 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    fprintf(stderr, "[%s] connecting to %s (role=%s, drift=%.1f ppm, sink=%s, buf=%uKiB)\n",
-            opts.client_id.c_str(), opts.url.c_str(),
-            channel_role_to_cstr(opts.initial_channel_role), opts.clock_drift_ppm,
-            opts.sink_mode.c_str(), resolved_audio_buffer_kb);
-    client->connect_to(opts.url);
+    std::string active_url = opts.url;
+    if (active_url.empty() && opts.discover_mdns) {
+        fprintf(stderr, "[%s] discovering Sendspin server via mDNS (filter='%s')...\n",
+                opts.client_id.c_str(), opts.server_name_filter.c_str());
+        auto found = discover_sendspin_server_mdns(2000, opts.server_name_filter);
+        if (found.has_value()) {
+            active_url = found->ws_url();
+            fprintf(stderr, "[%s] mDNS discovered '%s' -> %s\n", opts.client_id.c_str(),
+                    found->friendly_name.c_str(), active_url.c_str());
+        } else if (!opts.auto_reconnect) {
+            fprintf(stderr, "[%s] ERROR: mDNS discovery found no Sendspin server on LAN\n",
+                    opts.client_id.c_str());
+            return 1;
+        } else {
+            fprintf(stderr,
+                    "[%s] mDNS found no server yet; will keep retrying in background (--reconnect)\n",
+                    opts.client_id.c_str());
+        }
+    }
+
+    std::string active_server_ip = extract_host_from_ws_url(active_url);
+    if (!active_url.empty()) {
+        fprintf(stderr, "[%s] connecting to %s (role=%s, drift=%.1f ppm, sink=%s, buf=%uKiB)\n",
+                opts.client_id.c_str(), active_url.c_str(),
+                channel_role_to_cstr(opts.initial_channel_role), opts.clock_drift_ppm,
+                opts.sink_mode.c_str(), resolved_audio_buffer_kb);
+        client->connect_to(active_url);
+    }
 
     // Out-of-band UDP 4-timestamp sync client, started automatically once server/hello advertises
     // udp_sync_port.
@@ -1615,39 +1758,106 @@ int main(int argc, char* argv[]) {
     std::atomic<int64_t> udp_min_rtt_us{std::numeric_limits<int64_t>::max()};
     std::atomic<int64_t> udp_last_offset_us{0};
     std::atomic<uint64_t> udp_timeouts{0};
+    std::atomic<bool> udp_currently_timed_out{false};
+    std::atomic<int64_t> last_udp_ok_mono_us{0};
+    std::atomic<bool> session_udp_ok{false};
+    uint64_t udp_forced_reconnects = 0;
 
-    const std::string server_ip = extract_host_from_ws_url(opts.url);
     const auto start_wall = std::chrono::steady_clock::now();
     const int64_t start_mono_us = sendspin::monotonic_time_us();
     record_event("started", opts.client_id);
-    bool ever_connected = false;
     auto disconnected_since = start_wall;
     double reconnect_backoff_sec = 2.0;
+    uint32_t consecutive_reconnect_failures = 0;
 
     while (g_running.load(std::memory_order_acquire)) {
         client->loop();
+#ifdef SENDSPIN_HAS_ALSA
+        if (use_alsa) {
+            alsa_sink.poll_idle_close();
+        }
+#endif
 
         const auto now_wall = std::chrono::steady_clock::now();
         const auto elapsed = std::chrono::duration<double>(now_wall - start_wall).count();
 
         if (client->is_connected()) {
-            ever_connected = true;
             disconnected_since = now_wall;
             reconnect_backoff_sec = 2.0;
+            consecutive_reconnect_failures = 0;
+
+            // Half-open TCP/Wi-Fi self-healing: if UDP clock sync was healthy in this session
+            // and then went silent for >= (heartbeat_timeout_ms * udp_stale_timeouts) while WS
+            // still thinks it is connected, force a clean disconnect so auto-reconnect immediately
+            // restores playback. (UdpTimeSyncClient::on_timeout is edge-triggered once per outage.)
+            if (opts.auto_reconnect && opts.udp_stale_timeouts > 0 && active_udp_port != 0 &&
+                session_udp_ok.load(std::memory_order_acquire) &&
+                udp_currently_timed_out.load(std::memory_order_acquire)) {
+                const int64_t stale_limit_us =
+                    static_cast<int64_t>(opts.udp_heartbeat_timeout_ms) *
+                    static_cast<int64_t>(opts.udp_stale_timeouts) * 1000LL;
+                const int64_t silent_us =
+                    sendspin::monotonic_time_us() -
+                    last_udp_ok_mono_us.load(std::memory_order_acquire);
+                if (silent_us >= stale_limit_us) {
+                    fprintf(stderr,
+                            "[%s] UDP sync silent for %.1fs while WS appeared open; "
+                            "forcing reconnect\n",
+                            opts.client_id.c_str(), static_cast<double>(silent_us) / 1e6);
+                    record_event("udp_stale_reconnect",
+                                 std::to_string(silent_us / 1000LL) + "ms");
+                    udp_forced_reconnects++;
+                    udp_client.stop();
+                    active_udp_port = 0;
+                    session_udp_ok.store(false, std::memory_order_release);
+                    udp_currently_timed_out.store(false, std::memory_order_release);
+                    stream_active.store(false, std::memory_order_relaxed);
+                    client->disconnect(SendspinGoodbyeReason::RESTART);
+                    disconnected_since = now_wall;
+                    reconnect_backoff_sec = 0.5;
+                }
+            }
         } else {
+            stream_active.store(false, std::memory_order_relaxed);
             if (active_udp_port != 0) {
                 udp_client.stop();
                 active_udp_port = 0;
+                session_udp_ok.store(false, std::memory_order_release);
+                udp_currently_timed_out.store(false, std::memory_order_release);
             }
-            if (opts.auto_reconnect && ever_connected) {
+            // Retry both cold-start failures (e.g. speaker boots faster than NAS after power
+            // outage) and mid-session drops with exponential backoff (2s -> 4s -> 8s).
+            if (opts.auto_reconnect) {
                 const double offline_sec =
                     std::chrono::duration<double>(now_wall - disconnected_since).count();
                 if (offline_sec >= reconnect_backoff_sec) {
-                    fprintf(stderr, "[%s] connection lost for %.1fs; reconnecting to %s...\n",
-                            opts.client_id.c_str(), offline_sec, opts.url.c_str());
-                    client->connect_to(opts.url);
-                    disconnected_since = now_wall;
-                    reconnect_backoff_sec = std::min(reconnect_backoff_sec * 2.0, 8.0);
+                    // Automatically re-discover via mDNS if running in auto mode or if a static
+                    // IP failed 3+ consecutive times (e.g. NAS DHCP lease changed).
+                    if (opts.discover_mdns || active_url.empty() ||
+                        consecutive_reconnect_failures >= 3U) {
+                        auto found = discover_sendspin_server_mdns(1500, opts.server_name_filter);
+                        if (found.has_value()) {
+                            const std::string new_url = found->ws_url();
+                            if (!new_url.empty() && new_url != active_url) {
+                                fprintf(stderr,
+                                        "[%s] mDNS updated server '%s': %s -> %s\n",
+                                        opts.client_id.c_str(), found->friendly_name.c_str(),
+                                        active_url.c_str(), new_url.c_str());
+                                active_url = new_url;
+                                active_server_ip = extract_host_from_ws_url(active_url);
+                            }
+                        }
+                    }
+                    if (!active_url.empty()) {
+                        fprintf(stderr,
+                                "[%s] disconnected for %.1fs (attempt #%u); connecting to %s...\n",
+                                opts.client_id.c_str(), offline_sec,
+                                consecutive_reconnect_failures + 1U, active_url.c_str());
+                        client->connect_to(active_url);
+                    }
+                    consecutive_reconnect_failures++;
+                    disconnected_since = std::chrono::steady_clock::now();
+                    reconnect_backoff_sec = std::min(std::max(reconnect_backoff_sec * 2.0, 2.0), 8.0);
                 }
             }
         }
@@ -1660,7 +1870,7 @@ int main(int argc, char* argv[]) {
                                                      ? opts.udp_sync_port_override
                                                      : server_advertised_udp_port;
                 UdpTimeSyncClientConfig ucfg;
-                ucfg.server_ip = server_ip;
+                ucfg.server_ip = active_server_ip;
                 ucfg.server_port = target_udp_port;
                 ucfg.client_id = opts.client_id;
                 ucfg.heartbeat_interval_ms = opts.udp_heartbeat_interval_ms;
@@ -1669,10 +1879,18 @@ int main(int argc, char* argv[]) {
                 ucfg.initial_burst_spacing_ms = 20;
                 ucfg.steady_probes_per_tick = 3;
 
+                session_udp_ok.store(false, std::memory_order_release);
+                udp_currently_timed_out.store(false, std::memory_order_release);
+                last_udp_ok_mono_us.store(sendspin::monotonic_time_us(), std::memory_order_release);
+
                 if (udp_client.start(
                         ucfg,
                         [&](const UdpSyncMeasurement& m) {
                             udp_measurements.fetch_add(1, std::memory_order_relaxed);
+                            last_udp_ok_mono_us.store(sendspin::monotonic_time_us(),
+                                                      std::memory_order_release);
+                            session_udp_ok.store(true, std::memory_order_release);
+                            udp_currently_timed_out.store(false, std::memory_order_release);
                             udp_last_offset_us.store(m.offset_us, std::memory_order_relaxed);
                             int64_t prev_min = udp_min_rtt_us.load(std::memory_order_relaxed);
                             while (m.rtt_us < prev_min &&
@@ -1681,11 +1899,14 @@ int main(int argc, char* argv[]) {
                             client->apply_external_time_measurement(m.offset_us, m.max_error_us,
                                                                     m.client_recv_us);
                         },
-                        [&]() { udp_timeouts.fetch_add(1, std::memory_order_relaxed); })) {
+                        [&]() {
+                            udp_timeouts.fetch_add(1, std::memory_order_relaxed);
+                            udp_currently_timed_out.store(true, std::memory_order_release);
+                        })) {
                     active_udp_port = target_udp_port;
                     fprintf(stderr,
                             "[%s] UDP 4-timestamp sync started -> %s:%u (server advertised :%u)\n",
-                            opts.client_id.c_str(), server_ip.c_str(), active_udp_port,
+                            opts.client_id.c_str(), active_server_ip.c_str(), active_udp_port,
                             server_advertised_udp_port);
                 }
             }
@@ -1705,7 +1926,10 @@ int main(int argc, char* argv[]) {
             break;
         }
 
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        const bool idle_standby =
+            client->is_connected() && !stream_active.load(std::memory_order_relaxed) &&
+            !opts.has_duck_window;
+        std::this_thread::sleep_for(std::chrono::milliseconds(idle_standby ? 25 : 5));
     }
 
     const std::string final_role_str = channel_role_to_cstr(player.get_channel_role());
@@ -1765,6 +1989,8 @@ int main(int argc, char* argv[]) {
             out << "  \"udp_last_offset_us\": " << udp_last_offset_us.load() << ",\n";
             out << "  \"kalman_error_us\": " << last_sync_error_us.load() << ",\n";
             out << "  \"udp_timeouts\": " << udp_timeouts.load() << ",\n";
+            out << "  \"udp_forced_reconnects\": " << udp_forced_reconnects << ",\n";
+            out << "  \"active_url\": \"" << json_escape(active_url) << "\",\n";
             out << "  \"stream_starts\": " << stream_starts.load() << ",\n";
             out << "  \"stream_ends\": " << stream_ends.load() << ",\n";
             out << "  \"role_changes\": " << role_changes.load() << ",\n";

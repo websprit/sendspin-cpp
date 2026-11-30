@@ -192,6 +192,11 @@ struct PlayerRoleConfig {
     /// @brief Linear ramp duration (ms) for volume, mute, and voice-assistant ducking transitions.
     uint16_t gain_ramp_ms{OutputGainRamp::DEFAULT_RAMP_MS};
 
+    /// @brief Enables micro fade-in (using gain_ramp_ms) on stream start, seek (stream/clear), and
+    /// hard-sync discontinuities to eliminate audible click/pop artifacts on DACs and amplifiers.
+    /// Defaults to false so bit-exact library tests remain pass-through unless enabled.
+    bool declick_on_discontinuity{false};
+
     /// @brief When true, advertises "set_channel_role" in player supported_commands during hello
     /// and state reporting. Incoming set_channel_role commands are always honored regardless.
     bool advertise_channel_role_command{false};

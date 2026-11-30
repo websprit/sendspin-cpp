@@ -316,6 +316,9 @@ SyncTaskState SyncTask::handle_synchronize_audio(SyncContext& sync_context) {
 
         // Playtime estimate is advanced by transfer_audio() when the silence is actually sent
         sync_context.release_chunk = false;  // Keep decoded audio for after the silence
+        if (this->player_impl_->config.declick_on_discontinuity) {
+            sync_context.pending_declick = true;
+        }
 
         SS_LOGV(TAG,
                 "Hard sync: adding %" PRIu32 " frames of silence for %" PRId64 "us future error",
@@ -350,8 +353,15 @@ SyncTaskState SyncTask::handle_synchronize_audio(SyncContext& sync_context) {
                 dropped_frames, -raw_error);
 
         if (sync_context.decode_buffer->available() == 0) {
-            // Entire chunk was late
+            // Entire chunk was late; fade in the next freshly decoded chunk cleanly.
+            if (this->player_impl_->config.declick_on_discontinuity) {
+                sync_context.gain_ramp.reset(0.0f);
+                sync_context.pending_declick = false;
+            }
             return SyncTaskState::LOAD_CHUNK;
+        }
+        if (this->player_impl_->config.declick_on_discontinuity) {
+            sync_context.pending_declick = true;
         }
         sync_context.release_chunk = true;
     } else {
@@ -469,6 +479,26 @@ bool SyncTask::transfer_audio(SyncContext& sync_context) {
     this->send_pending_silence(sync_context);
 
     if (sync_context.silence_remaining == 0 && sync_context.release_chunk) {
+        if (sync_context.pending_declick && sync_context.decode_buffer->available() > 0) {
+            // decode_buffer was already scaled by target gain during decode; apply a unity
+            // 0.0 -> 1.0 micro fade-in so post-gap / post-drop playback resumes without clicks,
+            // and carry any unfinished ramp fraction seamlessly into the next chunk.
+            const uint8_t ch = sync_context.current_stream_info.get_channels();
+            const size_t bps = ch > 0 ? (sync_context.bytes_per_frame / ch) : 0U;
+            const uint32_t avail_frames = sync_context.current_stream_info.bytes_to_frames(
+                sync_context.decode_buffer->available());
+            OutputGainRamp declick_ramp;
+            declick_ramp.configure(sync_context.current_stream_info.get_sample_rate(),
+                                   this->player_impl_->config.gain_ramp_ms);
+            declick_ramp.reset(0.0f);
+            declick_ramp.process_in_place(sync_context.decode_buffer->get_buffer_start(),
+                                          avail_frames, ch, bps, 1.0f);
+            if (declick_ramp.current_gain() < 0.999f) {
+                sync_context.gain_ramp.reset(declick_ramp.current_gain() *
+                                             this->player_impl_->compute_target_output_gain());
+            }
+            sync_context.pending_declick = false;
+        }
         size_t decode_bytes_written =
             sync_context.decode_buffer->transfer_data_to_sink(AUDIO_WRITE_TIMEOUT_MS);
         this->track_sent_audio(sync_context, decode_bytes_written);
@@ -609,7 +639,10 @@ DecodeResult SyncTask::decode_chunk(SyncContext& sync_context) {
             }
             sync_context.gain_ramp.configure(decoded_stream_info.get_sample_rate(),
                                              this->player_impl_->config.gain_ramp_ms);
-            sync_context.gain_ramp.reset(this->player_impl_->compute_target_output_gain());
+            sync_context.gain_ramp.reset(this->player_impl_->config.declick_on_discontinuity
+                                             ? 0.0f
+                                             : this->player_impl_->compute_target_output_gain());
+            sync_context.pending_declick = false;
 
             if (this->player_impl_->config.adaptive_clock.enabled) {
                 if (!sync_context.resampler ||
@@ -941,6 +974,10 @@ void SyncTask::apply_stream_clear(SyncContext& sync_context) {
     sync_context.resampled_samples.clear();
     sync_context.asrc_has_origin = false;
     sync_context.asrc_input_frames = 0;
+    sync_context.pending_declick = false;
+    if (this->player_impl_->config.declick_on_discontinuity) {
+        sync_context.gain_ramp.reset(0.0f);
+    }
     this->event_flags_.clear(EventGroupBits::COMMAND_STREAM_CLEAR);
 }
 
@@ -988,6 +1025,7 @@ void SyncTask::reset_context(SyncContext& sync_context) {
     sync_context.aligning = true;
     sync_context.reported_error = false;
     sync_context.asrc_has_origin = false;
+    sync_context.pending_declick = false;
     sync_context.silence_remaining = 0;
     sync_context.resampled_samples.clear();
 

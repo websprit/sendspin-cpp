@@ -202,6 +202,19 @@ else()
     # Apply host configuration
     sendspin_configure_host(sendspin ${CMAKE_CURRENT_SOURCE_DIR})
 
+    # Optimize audio DSP hot paths (32-tap polyphase ASRC & fixed-point Opus codec) with -O3 even
+    # under MinSizeRel (-Os) so Cortex-A35 NEON auto-vectorization stays enabled for playback
+    # headroom while keeping the rest of the binary compact for embedded Flash.
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        if(SENDSPIN_ENABLE_PLAYER)
+            set_source_files_properties(src/windowed_sinc_resampler.cpp
+                PROPERTIES COMPILE_OPTIONS "$<$<NOT:$<CONFIG:Debug>>:-O3>")
+        endif()
+        if(TARGET micro_opus)
+            target_compile_options(micro_opus PRIVATE "$<$<NOT:$<CONFIG:Debug>>:-O3>")
+        endif()
+    endif()
+
     # Examples
     option(SENDSPIN_BUILD_SPEAKER_DAEMON
            "Build lightweight speaker daemon/E2E runner (player-only compatible, no TUI deps)"

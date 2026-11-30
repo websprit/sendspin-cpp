@@ -474,6 +474,7 @@ int main(int argc, char** argv) {
             if (!ws_init) {
                 return;
             }
+            ws_init->setPingInterval(10);
             const std::string conn_id = conn_state->getId();
             ws_init->setOnMessageCallback(
                 [&, ws_weak, conn_id](const ix::WebSocketMessagePtr& msg) {

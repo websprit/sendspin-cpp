@@ -103,6 +103,7 @@ struct SyncContext {
     bool reported_error{false};  // True between reporting ERROR and recovering to SYNCHRONIZED;
                                  // edge-triggers the client/state transitions.
     bool asrc_has_origin{false};
+    bool pending_declick{false};  // Apply unity 0->1 micro fade-in to held decode_buffer on release
 };
 
 /// @brief Event flag bits used for sync task lifecycle and command signaling

@@ -36,13 +36,17 @@ add_executable(sendspin_tests
     test_visualizer_role.cpp
     test_artwork_role.cpp
     test_server_discovery.cpp
+    test_mdns_discover.cpp
+    ../examples/common/mdns_discover.cpp
 )
 
 # Reach the library's private headers (protocol_messages.h, time_filter.h, ...).
 # The public include/ dir and ArduinoJson propagate transitively from `sendspin`.
 # Use CMAKE_CURRENT_SOURCE_DIR (not CMAKE_SOURCE_DIR) so the path stays correct even
 # if sendspin is ever added as a subdirectory of a larger superproject.
-target_include_directories(sendspin_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+target_include_directories(sendspin_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src
+    ${CMAKE_CURRENT_SOURCE_DIR}/../examples/common)
 
 target_link_libraries(sendspin_tests PRIVATE sendspin GTest::gtest_main)
 

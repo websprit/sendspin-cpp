@@ -1,4 +1,8 @@
-add_executable(sendspin_speaker main.cpp)
+add_executable(sendspin_speaker
+    main.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../common/mdns_discover.cpp
+)
+target_include_directories(sendspin_speaker PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../common)
 target_link_libraries(sendspin_speaker PRIVATE sendspin)
 target_compile_features(sendspin_speaker PRIVATE cxx_std_20)
 target_compile_options(sendspin_speaker PRIVATE -Wall -Wextra)

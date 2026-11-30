@@ -18,8 +18,7 @@ start() {
         return 0
     fi
     if [ -z "${SENDSPIN_URL:-}" ]; then
-        echo "Error: SENDSPIN_URL not configured in ${ENV_FILE}" >&2
-        return 1
+        SENDSPIN_URL="auto"
     fi
     if [ ! -x "${DAEMON}" ]; then
         echo "Error: daemon binary not found or not executable: ${DAEMON}" >&2
@@ -35,6 +34,10 @@ start() {
     if [ "${SOFTWARE_VOLUME:-1}" = "1" ]; then
         VOL_FLAG="--software-volume"
     fi
+    NAME_FLAG=""
+    if [ -n "${SERVER_NAME:-}" ]; then
+        NAME_FLAG="--server-name ${SERVER_NAME}"
+    fi
 
     echo "Starting sendspin_speaker (${CLIENT_ID:-sendspin-speaker} -> ${SENDSPIN_URL})..."
     # shellcheck disable=SC2086
@@ -48,6 +51,7 @@ start() {
         --sink "${SINK_MODE:-alsa}" \
         --alsa-device "${ALSA_DEVICE:-hw:0,0}" \
         --alsa-format "${ALSA_FORMAT:-auto}" \
+        --alsa-idle-close-sec "${ALSA_IDLE_CLOSE_SEC:-5}" \
         --period-frames "${PERIOD_FRAMES:-768}" \
         --periods "${PERIODS:-4}" \
         --audio-buffer-kb "${AUDIO_BUFFER_KB:-0}" \
@@ -57,7 +61,7 @@ start() {
         --udp-heartbeat-timeout-ms "${UDP_HEARTBEAT_TIMEOUT_MS:-3000}" \
         --reconnect \
         --log-level "${LOG_LEVEL:-info}" \
-        ${VOL_FLAG} ${EXTRA_ARGS:-} \
+        ${VOL_FLAG} ${NAME_FLAG} ${EXTRA_ARGS:-} \
         >>"${LOGFILE}" 2>&1 &
     echo "$!" > "${PIDFILE}"
 }

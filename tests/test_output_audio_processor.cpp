@@ -280,3 +280,49 @@ TEST(OutputAudioProcessorTest, UpconvertsS16AndS24LeToS32LeAccurately) {
     EXPECT_FALSE(upconvert_le_pcm_to_s32(s16_bytes.data(), 1, s32_bytes.data(), 1));
     EXPECT_FALSE(upconvert_le_pcm_to_s32(nullptr, 2, s32_bytes.data(), 1));
 }
+
+TEST(OutputAudioProcessorTest, DeclickConfigDefaultsFalseAndUnityFadeBridgesAcrossChunks) {
+    // Library default must remain false to preserve bit-exact pass-through unless enabled.
+    PlayerRoleConfig default_cfg;
+    EXPECT_FALSE(default_cfg.declick_on_discontinuity);
+
+    // Simulate a held chunk already scaled to 50% target gain (0.5f), shorter than 10 ms ramp
+    // (240 frames @ 48 kHz = 5 ms), followed by the next chunk scaled by main gain_ramp.
+    constexpr float target_gain = 0.5f;
+    constexpr size_t half_ramp_frames = 240;
+    std::vector<uint8_t> chunk1(half_ramp_frames * 4);
+    for (size_t f = 0; f < half_ramp_frames; ++f) {
+        const int16_t v = static_cast<int16_t>(20000 * target_gain);
+        chunk1[f * 4 + 0] = static_cast<uint8_t>(static_cast<uint16_t>(v) & 0xFFU);
+        chunk1[f * 4 + 1] = static_cast<uint8_t>((static_cast<uint16_t>(v) >> 8U) & 0xFFU);
+        chunk1[f * 4 + 2] = chunk1[f * 4 + 0];
+        chunk1[f * 4 + 3] = chunk1[f * 4 + 1];
+    }
+
+    OutputGainRamp declick_ramp;
+    declick_ramp.configure(48000, 10);  // 480 frames
+    declick_ramp.reset(0.0f);
+    declick_ramp.process_in_place(chunk1.data(), half_ramp_frames, 2, 2, 1.0f);
+
+    // First sample must start near zero (no step click); midpoint reaches ~50% of target_gain.
+    EXPECT_LT(std::abs(read_s16_le(&chunk1[0])), 60);
+    EXPECT_NEAR(declick_ramp.current_gain(), 0.5f, 0.01f);
+    EXPECT_NEAR(read_s16_le(&chunk1[(half_ramp_frames - 1) * 4]), 5000, 60);
+
+    // Carry unfinished ramp smoothly into the next unscaled chunk.
+    OutputGainRamp main_ramp;
+    main_ramp.configure(48000, 10);
+    main_ramp.reset(declick_ramp.current_gain() * target_gain);
+    std::vector<uint8_t> chunk2(480 * 4);
+    for (size_t f = 0; f < 480; ++f) {
+        const int16_t v = 20000;
+        chunk2[f * 4 + 0] = static_cast<uint8_t>(static_cast<uint16_t>(v) & 0xFFU);
+        chunk2[f * 4 + 1] = static_cast<uint8_t>((static_cast<uint16_t>(v) >> 8U) & 0xFFU);
+        chunk2[f * 4 + 2] = chunk2[f * 4 + 0];
+        chunk2[f * 4 + 3] = chunk2[f * 4 + 1];
+    }
+    main_ramp.process_in_place(chunk2.data(), 480, 2, 2, target_gain);
+    // Seam between chunk1 end (~5000) and chunk2 start (~5020) has no jump, then settles at 10000.
+    EXPECT_NEAR(read_s16_le(&chunk2[0]), 5000, 100);
+    EXPECT_NEAR(read_s16_le(&chunk2[479 * 4]), 10000, 20);
+}
