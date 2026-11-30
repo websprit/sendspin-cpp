@@ -1149,9 +1149,13 @@ int main(int argc, char* argv[]) {
     std::atomic<uint64_t> volume_changes{0};
     std::atomic<uint64_t> mute_changes{0};
     std::atomic<float> last_sync_error_us{0.0f};
+    const bool collect_telemetry = !opts.stats_json_path.empty();
     std::mutex events_mu;
     std::vector<SpeakerEvent> events;
     auto record_event = [&](const char* kind, std::string detail) {
+        if (!collect_telemetry) {
+            return;
+        }
         std::lock_guard<std::mutex> lock(events_mu);
         events.push_back(SpeakerEvent{sendspin::monotonic_time_us(), kind, std::move(detail)});
     };
@@ -1173,6 +1177,7 @@ int main(int argc, char* argv[]) {
         std::atomic<uint64_t>& stream_ends;
         std::atomic<uint64_t>& volume_changes;
         std::atomic<uint64_t>& mute_changes;
+        bool collect_telemetry;
         std::mutex& events_mu;
         std::vector<SpeakerEvent>& events;
 
@@ -1185,7 +1190,7 @@ int main(int argc, char* argv[]) {
 #endif
                              std::atomic<uint64_t>& rc, std::atomic<uint64_t>& ss,
                              std::atomic<uint64_t>& se, std::atomic<uint64_t>& vc,
-                             std::atomic<uint64_t>& mc, std::mutex& em,
+                             std::atomic<uint64_t>& mc, bool collect_tel, std::mutex& em,
                              std::vector<SpeakerEvent>& ev)
             : player(p),
               virtual_sink(vs),
@@ -1203,10 +1208,14 @@ int main(int argc, char* argv[]) {
               stream_ends(se),
               volume_changes(vc),
               mute_changes(mc),
+              collect_telemetry(collect_tel),
               events_mu(em),
               events(ev) {}
 
         void add_event(const char* kind, std::string detail) {
+            if (!collect_telemetry) {
+                return;
+            }
             std::lock_guard<std::mutex> lock(events_mu);
             events.push_back(SpeakerEvent{sendspin::monotonic_time_us(), kind, std::move(detail)});
         }
@@ -1331,6 +1340,7 @@ int main(int argc, char* argv[]) {
         stream_ends,
         volume_changes,
         mute_changes,
+        collect_telemetry,
         events_mu,
         events,
     };

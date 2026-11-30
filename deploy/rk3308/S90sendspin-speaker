@@ -1,0 +1,98 @@
+#!/bin/sh
+# Buildroot / BusyBox SysVinit service script for RK3308 speaker firmware.
+# Install to: /etc/init.d/S90sendspin-speaker (chmod +x)
+
+DAEMON="${SENDSPIN_BIN:-/usr/local/bin/sendspin_speaker}"
+ENV_FILE="${SENDSPIN_ENV:-/etc/default/sendspin-speaker}"
+PIDFILE="${SENDSPIN_PIDFILE:-/var/run/sendspin-speaker.pid}"
+LOGFILE="${SENDSPIN_LOGFILE:-/var/log/sendspin-speaker.log}"
+
+if [ -f "${ENV_FILE}" ]; then
+    # shellcheck disable=SC1090
+    . "${ENV_FILE}"
+fi
+
+start() {
+    if [ -f "${PIDFILE}" ] && kill -0 "$(cat "${PIDFILE}")" 2>/dev/null; then
+        echo "sendspin_speaker is already running (pid $(cat "${PIDFILE}"))"
+        return 0
+    fi
+    if [ -z "${SENDSPIN_URL:-}" ]; then
+        echo "Error: SENDSPIN_URL not configured in ${ENV_FILE}" >&2
+        return 1
+    fi
+    if [ ! -x "${DAEMON}" ]; then
+        echo "Error: daemon binary not found or not executable: ${DAEMON}" >&2
+        return 1
+    fi
+
+    # Enable RT priority and memory locking for the audio output thread
+    ulimit -r 99 2>/dev/null || true
+    ulimit -l unlimited 2>/dev/null || true
+
+    VOL_FLAG=""
+    if [ "${SOFTWARE_VOLUME:-1}" = "1" ]; then
+        VOL_FLAG="--software-volume"
+    fi
+
+    echo "Starting sendspin_speaker (${CLIENT_ID:-sendspin-speaker} -> ${SENDSPIN_URL})..."
+    # shellcheck disable=SC2086
+    nohup "${DAEMON}" \
+        --url "${SENDSPIN_URL}" \
+        --client-id "${CLIENT_ID:-sendspin-speaker}" \
+        --name "${SPEAKER_NAME:-RK3308 Speaker}" \
+        --listen-port "${LISTEN_PORT:-18928}" \
+        --channel-role "${CHANNEL_ROLE:-stereo}" \
+        --codec "${CODEC:-opus}" \
+        --sink "${SINK_MODE:-alsa}" \
+        --alsa-device "${ALSA_DEVICE:-hw:0,0}" \
+        --period-frames "${PERIOD_FRAMES:-768}" \
+        --periods "${PERIODS:-4}" \
+        --rt-priority "${RT_PRIORITY:-65}" \
+        --initial-volume "${INITIAL_VOLUME:-85}" \
+        --udp-heartbeat-interval-ms "${UDP_HEARTBEAT_INTERVAL_MS:-500}" \
+        --udp-heartbeat-timeout-ms "${UDP_HEARTBEAT_TIMEOUT_MS:-3000}" \
+        --reconnect \
+        --log-level "${LOG_LEVEL:-info}" \
+        ${VOL_FLAG} ${EXTRA_ARGS:-} \
+        >>"${LOGFILE}" 2>&1 &
+    echo "$!" > "${PIDFILE}"
+}
+
+stop() {
+    if [ ! -f "${PIDFILE}" ]; then
+        echo "sendspin_speaker is not running"
+        return 0
+    fi
+    PID="$(cat "${PIDFILE}")"
+    if kill -0 "${PID}" 2>/dev/null; then
+        echo "Stopping sendspin_speaker (pid ${PID})..."
+        kill -TERM "${PID}" 2>/dev/null || true
+        i=0
+        while [ "${i}" -lt 20 ] && kill -0 "${PID}" 2>/dev/null; do
+            sleep 0.1 2>/dev/null || sleep 1
+            i=$((i + 1))
+        done
+        if kill -0 "${PID}" 2>/dev/null; then
+            kill -KILL "${PID}" 2>/dev/null || true
+        fi
+    fi
+    rm -f "${PIDFILE}"
+}
+
+status() {
+    if [ -f "${PIDFILE}" ] && kill -0 "$(cat "${PIDFILE}")" 2>/dev/null; then
+        echo "sendspin_speaker running (pid $(cat "${PIDFILE}"))"
+        return 0
+    fi
+    echo "sendspin_speaker stopped"
+    return 3
+}
+
+case "${1:-}" in
+    start)   start ;;
+    stop)    stop ;;
+    restart) stop; start ;;
+    status)  status ;;
+    *)       echo "Usage: $0 {start|stop|restart|status}" >&2; exit 2 ;;
+esac

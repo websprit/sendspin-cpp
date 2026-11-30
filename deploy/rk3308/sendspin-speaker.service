@@ -1,0 +1,40 @@
+[Unit]
+Description=Sendspin RK3308 Synchronized Wi-Fi Speaker Daemon
+After=network-online.target sound.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/default/sendspin-speaker
+ExecStart=/bin/sh -ec '\
+  VOL_FLAG=""; \
+  if [ "${SOFTWARE_VOLUME:-1}" = "1" ]; then VOL_FLAG="--software-volume"; fi; \
+  exec /usr/local/bin/sendspin_speaker \
+    --url "${SENDSPIN_URL}" \
+    --client-id "${CLIENT_ID}" \
+    --name "${SPEAKER_NAME}" \
+    --listen-port "${LISTEN_PORT:-18928}" \
+    --channel-role "${CHANNEL_ROLE:-stereo}" \
+    --codec "${CODEC:-opus}" \
+    --sink "${SINK_MODE:-alsa}" \
+    --alsa-device "${ALSA_DEVICE:-hw:0,0}" \
+    --period-frames "${PERIOD_FRAMES:-768}" \
+    --periods "${PERIODS:-4}" \
+    --rt-priority "${RT_PRIORITY:-65}" \
+    --initial-volume "${INITIAL_VOLUME:-85}" \
+    --udp-heartbeat-interval-ms "${UDP_HEARTBEAT_INTERVAL_MS:-500}" \
+    --udp-heartbeat-timeout-ms "${UDP_HEARTBEAT_TIMEOUT_MS:-3000}" \
+    --reconnect \
+    --log-level "${LOG_LEVEL:-info}" \
+    ${VOL_FLAG} ${EXTRA_ARGS:-}'
+Restart=always
+RestartSec=2
+
+# Allow the audio thread to acquire SCHED_FIFO + mlockall() while keeping
+# network/control threads on normal scheduling so system watchdogs never starve.
+LimitRTPRIO=99
+LimitMEMLOCK=infinity
+LimitNOFILE=4096
+
+[Install]
+WantedBy=multi-user.target

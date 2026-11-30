@@ -1,0 +1,33 @@
+# Reference low-jitter ALSA configuration for RK3308 synchronized Wi-Fi speakers.
+#
+# Key principles for <= +/-0.5 ms stereo-pair acoustic synchronization:
+#   1. Bypass dmix/plug software resamplers whenever exclusive DAC access is available,
+#      because software mixing adds 10-30 ms of variable latency and masks hardware
+#      SND_PCM_TSTAMP_TYPE_MONOTONIC_RAW DMA timestamps.
+#   2. Lock playback format to 48 kHz / 2ch / S16_LE (matching Opus 48 kHz decode output
+#      and sendspin_speaker's 768-frame x 4-period = 64 ms ring geometry).
+#   3. If the board runs vendor RKStudio DSP as an ALSA PCM plugin (e.g. snd_pcm_rkstudio),
+#      preserve the vendor /etc/asound.conf and point ALSA_DEVICE to that PCM name instead.
+
+pcm.sendspin_hw {
+    type hw
+    card 0
+    device 0
+    format S16_LE
+    rate 48000
+    channels 2
+}
+
+# Fallback plug wrapper ONLY when hardware DAC requires S32_LE (e.g. RK3308 I2S TDM):
+# converts bit width in-place without rate conversion when source is already 48 kHz.
+pcm.sendspin_s32_plug {
+    type linear
+    slave {
+        pcm {
+            type hw
+            card 0
+            device 0
+        }
+        format S32_LE
+    }
+}
