@@ -37,8 +37,12 @@ add_executable(sendspin_tests
     test_artwork_role.cpp
     test_server_discovery.cpp
     test_mdns_discover.cpp
-    ../examples/common/mdns_discover.cpp
+    test_embed_c_api.cpp
+    test_embed_c_abi.c
 )
+if(NOT SENDSPIN_BUILD_EMBED_C_API)
+    target_sources(sendspin_tests PRIVATE ../examples/common/mdns_discover.cpp)
+endif()
 
 # Reach the library's private headers (protocol_messages.h, time_filter.h, ...).
 # The public include/ dir and ArduinoJson propagate transitively from `sendspin`.

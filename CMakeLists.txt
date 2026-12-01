@@ -100,7 +100,7 @@ if(ESP_IDF_BUILD)
 # ==============================================================================
 
 else()
-    project(sendspin VERSION 0.1.0 LANGUAGES CXX)
+    project(sendspin VERSION 0.1.0 LANGUAGES C CXX)
 
     # Role selection options
     option(SENDSPIN_MINIMAL_PLAYER_PROFILE
@@ -199,6 +199,29 @@ else()
     endif()
     option(BUILD_EXAMPLES "Build host examples" ${_sendspin_is_top_level})
 
+    option(SENDSPIN_BUILD_EMBED_C_API
+           "Build the pure-C embedded speaker SDK (sendspin_embed.h) with built-in mDNS/UDP/ALSA"
+           ON)
+    if(SENDSPIN_BUILD_EMBED_C_API AND SENDSPIN_ENABLE_PLAYER)
+        target_sources(sendspin PRIVATE
+            examples/common/mdns_discover.cpp
+            src/host/embed_c_api.cpp
+        )
+        target_include_directories(sendspin PRIVATE examples/common)
+        if(UNIX AND NOT APPLE)
+            find_package(ALSA QUIET)
+            if(ALSA_FOUND)
+                target_sources(sendspin PRIVATE examples/common/alsa_playout_adapter.cpp)
+                target_include_directories(sendspin PRIVATE ${ALSA_INCLUDE_DIRS})
+                target_link_libraries(sendspin PUBLIC ${ALSA_LIBRARIES})
+                target_compile_definitions(sendspin PUBLIC SENDSPIN_HAS_ALSA=1)
+                message(STATUS "sendspin: embedded C API ALSA backend enabled (${ALSA_LIBRARIES})")
+            else()
+                message(STATUS "sendspin: ALSA not found; embedded C API built without ALSA sink")
+            endif()
+        endif()
+    endif()
+
     # Apply host configuration
     sendspin_configure_host(sendspin ${CMAKE_CURRENT_SOURCE_DIR})
 
@@ -221,6 +244,13 @@ else()
            ${_sendspin_is_top_level})
     if(SENDSPIN_BUILD_SPEAKER_DAEMON AND SENDSPIN_ENABLE_PLAYER)
         add_subdirectory(examples/speaker_daemon)
+    endif()
+
+    option(SENDSPIN_BUILD_EMBED_DEMO
+           "Build pure-C11 reference host example using sendspin_embed.h"
+           ${_sendspin_is_top_level})
+    if(SENDSPIN_BUILD_EMBED_DEMO AND SENDSPIN_BUILD_EMBED_C_API AND SENDSPIN_ENABLE_PLAYER)
+        add_subdirectory(examples/embed_c_demo)
     endif()
 
     option(SENDSPIN_BUILD_MASTER_RELAY
