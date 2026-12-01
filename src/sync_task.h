@@ -65,6 +65,7 @@ enum class DecodeResult : uint8_t {
 struct SyncContext {
     // Struct fields
     AudioStreamInfo current_stream_info;  // Contains uint32_t and smaller members
+    ChannelRoleMixer channel_mixer;       // Click-free stereo/left/right/mono crossfade mixer
     OutputGainRamp gain_ramp;             // Software perceptual loudness + ducking ramp
 
     // Pointer fields
@@ -235,11 +236,10 @@ protected:
     /// the sink and updates the playtime estimate. No-op when no silence is pending.
     void send_pending_silence(SyncContext& sync_context);
 
-    /// @brief Bridges an encoded-chunk underflow while aligning (startup/post-seek) by feeding the
-    /// sink silence (up to UNDERFLOW_SILENCE_KEEPALIVE_MS) instead of letting the DAC run dry,
-    /// stopping after the current silence write once a chunk lands or a lifecycle command fires.
-    /// Only called while aligning; see handle_load_chunk().
-    void fill_underflow_silence(SyncContext& sync_context);
+    /// @brief Bridges an encoded-chunk or initial time-sync wait while aligning (startup/post-seek)
+    /// by feeding the sink silence (up to UNDERFLOW_SILENCE_KEEPALIVE_MS) instead of letting the
+    /// DAC run dry. Only called while aligning; see handle_load_chunk().
+    void fill_underflow_silence(SyncContext& sync_context, bool stop_on_chunk = true);
 
     /// @brief Transfers pending silence (if any) then the decoded chunk to the sink
     /// Returns true when all data has been sent, false if more transfers are needed.

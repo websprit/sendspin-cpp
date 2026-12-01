@@ -47,6 +47,66 @@ std::optional<ChannelRole> channel_role_from_string(const std::string& str);
 void apply_channel_role_in_place(uint8_t* pcm_data, size_t frame_count, uint8_t channels,
                                  size_t bytes_per_sample, ChannelRole role);
 
+/// @brief Click-free 2x2 matrix crossfade mixer for live ChannelRole switches.
+/// Operates in-place on interleaved 2-channel PCM with zero heap allocation.
+/// Steady state takes the bit-exact fast path identical to apply_channel_role_in_place();
+/// live role changes smoothly crossfade the 2x2 routing matrix over ramp_ms (default 10 ms)
+/// so switching between stereo/left/right/mono mid-playback never emits a pop/click.
+class ChannelRoleMixer {
+public:
+    static constexpr uint16_t DEFAULT_RAMP_MS = 10U;
+
+    ChannelRoleMixer() = default;
+
+    /// @brief Configures crossfade duration for a given stream sample rate.
+    void configure(uint32_t sample_rate, uint16_t ramp_ms = DEFAULT_RAMP_MS);
+
+    /// @brief Immediately locks the mixer matrix to initial_role without ramping (e.g. stream start).
+    void reset(ChannelRole initial_role = ChannelRole::STEREO);
+
+    /// @brief Applies channel role routing in place, smoothly crossfading on live role transitions.
+    void process_in_place(uint8_t* pcm_data, size_t frame_count, uint8_t channels,
+                          size_t bytes_per_sample, ChannelRole target_role);
+
+    ChannelRole current_role() const {
+        return this->current_role_;
+    }
+
+    bool is_transitioning() const {
+        return this->ramping_;
+    }
+
+    uint32_t ramp_frames() const {
+        return this->ramp_frames_;
+    }
+
+private:
+    uint32_t ramp_frames_{480};  // Default 10 ms at 48 kHz
+    ChannelRole current_role_{ChannelRole::STEREO};
+    ChannelRole target_role_{ChannelRole::STEREO};
+    double cur_ll_{1.0};
+    double cur_lr_{0.0};
+    double cur_rl_{0.0};
+    double cur_rr_{1.0};
+    double start_ll_{1.0};
+    double start_lr_{0.0};
+    double start_rl_{0.0};
+    double start_rr_{1.0};
+    double end_ll_{1.0};
+    double end_lr_{0.0};
+    double end_rl_{0.0};
+    double end_rr_{1.0};
+    uint32_t ramp_progress_frames_{0};
+    bool ramping_{false};
+};
+
+/// @brief Downmixes interleaved 2-channel signed little-endian PCM (1..4 bytes/sample) into
+/// 1-channel mono PCM ((L + R) / 2, overflow-safe) in a caller-provided buffer with zero heap
+/// allocation. When ChannelRole::LEFT or ChannelRole::RIGHT has already been applied upstream,
+/// L == R so (L + R) / 2 preserves the routed channel bit-identically for 1ch hardware DACs.
+bool downmix_stereo_to_mono_pcm(const uint8_t* src_2ch, size_t frame_count, size_t bytes_per_sample,
+                                uint8_t* dst_1ch);
+
 /// @brief Upconverts packed signed little-endian PCM samples (16-bit S16_LE or 24-bit S24_3LE)
 /// to 32-bit signed little-endian S32_LE in a caller-provided buffer (zero heap allocation).
 /// Useful on embedded I2S/TDM/RKStudio ALSA outputs that only accept 32-bit hardware frames.

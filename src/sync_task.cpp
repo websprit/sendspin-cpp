@@ -243,9 +243,14 @@ SyncTaskState SyncTask::handle_initial_sync(SyncContext& sync_context) {
 SyncTaskState SyncTask::handle_load_chunk(SyncContext& sync_context) {
     if (!this->client_->is_time_synced()) {
         // Wait for the time filter to receive its first measurement before processing audio chunks.
-        // Without a valid time offset, server timestamps can't be correctly converted to client
-        // timestamps.
-        std::this_thread::sleep_for(std::chrono::milliseconds(WAIT_FOR_TIME_SYNC_MS));
+        // While aligning (e.g. real Wi-Fi startup where ALSA has already primed and started), keep
+        // feeding silence so the hardware ring buffer never underruns while waiting for the first
+        // time sync packet.
+        if (sync_context.aligning) {
+            this->fill_underflow_silence(sync_context, /*stop_on_chunk=*/false);
+        } else {
+            std::this_thread::sleep_for(std::chrono::milliseconds(WAIT_FOR_TIME_SYNC_MS));
+        }
         return SyncTaskState::LOAD_CHUNK;
     }
     if (!this->load_next_chunk(sync_context)) {
@@ -451,11 +456,11 @@ void SyncTask::send_pending_silence(SyncContext& sync_context) {
     }
 }
 
-void SyncTask::fill_underflow_silence(SyncContext& sync_context) {
+void SyncTask::fill_underflow_silence(SyncContext& sync_context, bool stop_on_chunk) {
     // Bridge a startup/post-seek underflow: keep the sink fed with silence until the next chunk
-    // arrives instead of spinning and draining the DAC. Feeding silence advances
-    // new_audio_client_playtime, so handle_synchronize_audio() re-aligns the next chunk against it
-    // once one arrives.
+    // arrives (or initial time sync completes) instead of spinning and draining the DAC. Feeding
+    // silence advances new_audio_client_playtime, so handle_synchronize_audio() re-aligns the next
+    // chunk against it once ready.
     if (this->player_impl_->listener == nullptr) {
         return;
     }
@@ -464,12 +469,12 @@ void SyncTask::fill_underflow_silence(SyncContext& sync_context) {
             sync_context.current_stream_info, UNDERFLOW_SILENCE_KEEPALIVE_MS);
     }
     // Drain the window block by block; send_pending_silence() blocks on sink backpressure. The loop
-    // re-checks between blocks, so it stops after the current write once a chunk lands or a
-    // lifecycle command fires.
-    while (
-        (sync_context.silence_remaining > 0) &&
-        (this->encoded_ring_buffer_->chunks_waiting() == 0) &&
-        !(this->event_flags_.get() & (COMMAND_STOP | COMMAND_STREAM_END | COMMAND_STREAM_CLEAR))) {
+    // re-checks between blocks, so it stops after the current write once ready or a lifecycle
+    // command fires.
+    while ((sync_context.silence_remaining > 0) &&
+           (!stop_on_chunk || this->encoded_ring_buffer_->chunks_waiting() == 0) &&
+           (stop_on_chunk || !this->client_->is_time_synced()) &&
+           !(this->event_flags_.get() & (COMMAND_STOP | COMMAND_STREAM_END | COMMAND_STREAM_CLEAR))) {
         this->send_pending_silence(sync_context);
     }
 }
@@ -637,6 +642,9 @@ DecodeResult SyncTask::decode_chunk(SyncContext& sync_context) {
                 sync_context.current_stream_info = decoded_stream_info;
                 sync_context.bytes_per_frame = sync_context.current_stream_info.frames_to_bytes(1);
             }
+            sync_context.channel_mixer.configure(decoded_stream_info.get_sample_rate(),
+                                                 this->player_impl_->config.gain_ramp_ms);
+            sync_context.channel_mixer.reset(this->player_impl_->get_channel_role());
             sync_context.gain_ramp.configure(decoded_stream_info.get_sample_rate(),
                                              this->player_impl_->config.gain_ramp_ms);
             sync_context.gain_ramp.reset(this->player_impl_->config.declick_on_discontinuity
@@ -751,9 +759,9 @@ DecodeResult SyncTask::decode_chunk(SyncContext& sync_context) {
             stream_channels > 0 ? (sync_context.bytes_per_frame / stream_channels) : 0U;
         const uint32_t decoded_frames =
             sync_context.current_stream_info.bytes_to_frames(sync_context.decode_buffer->available());
-        apply_channel_role_in_place(sync_context.decode_buffer->get_buffer_start(), decoded_frames,
-                                    stream_channels, bytes_per_sample,
-                                    this->player_impl_->get_channel_role());
+        sync_context.channel_mixer.process_in_place(
+            sync_context.decode_buffer->get_buffer_start(), decoded_frames, stream_channels,
+            bytes_per_sample, this->player_impl_->get_channel_role());
 
         if (this->player_impl_->config.adaptive_clock.enabled) {
             const DecodeResult resample_result =

@@ -28,17 +28,41 @@ namespace {
 constexpr float GAIN_EPSILON = 1e-6f;
 constexpr float MIN_ATTENUATION_DB = -96.0f;
 
-inline int32_t scale_q31_sample(int32_t sample_q31, float gain) {
-    const double scaled = static_cast<double>(sample_q31) * static_cast<double>(gain);
+inline int32_t clamp_double_to_q31(double value) {
     constexpr double MIN_I32 = static_cast<double>(std::numeric_limits<int32_t>::min());
     constexpr double MAX_I32 = static_cast<double>(std::numeric_limits<int32_t>::max());
-    if (scaled <= MIN_I32) {
+    if (value <= MIN_I32) {
         return std::numeric_limits<int32_t>::min();
     }
-    if (scaled >= MAX_I32) {
+    if (value >= MAX_I32) {
         return std::numeric_limits<int32_t>::max();
     }
-    return static_cast<int32_t>(std::llround(scaled));
+    return static_cast<int32_t>(std::llround(value));
+}
+
+inline int32_t scale_q31_sample(int32_t sample_q31, float gain) {
+    return clamp_double_to_q31(static_cast<double>(sample_q31) * static_cast<double>(gain));
+}
+
+struct RoutingMatrix {
+    double ll;
+    double lr;
+    double rl;
+    double rr;
+};
+
+RoutingMatrix matrix_for_channel_role(ChannelRole role) {
+    switch (role) {
+        case ChannelRole::LEFT:
+            return {1.0, 0.0, 1.0, 0.0};
+        case ChannelRole::RIGHT:
+            return {0.0, 1.0, 0.0, 1.0};
+        case ChannelRole::MONO:
+            return {0.5, 0.5, 0.5, 0.5};
+        case ChannelRole::STEREO:
+        default:
+            return {1.0, 0.0, 0.0, 1.0};
+    }
 }
 
 }  // namespace
@@ -110,6 +134,121 @@ void apply_channel_role_in_place(uint8_t* pcm_data, size_t frame_count, uint8_t 
             pack_q31_as_audio_sample(avg, base + bytes_per_sample, bytes_per_sample);
         }
     }
+}
+
+void ChannelRoleMixer::configure(uint32_t sample_rate, uint16_t ramp_ms) {
+    if (sample_rate == 0U || ramp_ms == 0U) {
+        this->ramp_frames_ = 1U;
+        return;
+    }
+    const uint64_t frames =
+        (static_cast<uint64_t>(sample_rate) * static_cast<uint64_t>(ramp_ms)) / 1000ULL;
+    this->ramp_frames_ = frames == 0ULL ? 1U : static_cast<uint32_t>(frames);
+}
+
+void ChannelRoleMixer::reset(ChannelRole initial_role) {
+    const RoutingMatrix m = matrix_for_channel_role(initial_role);
+    this->current_role_ = initial_role;
+    this->target_role_ = initial_role;
+    this->cur_ll_ = this->start_ll_ = this->end_ll_ = m.ll;
+    this->cur_lr_ = this->start_lr_ = this->end_lr_ = m.lr;
+    this->cur_rl_ = this->start_rl_ = this->end_rl_ = m.rl;
+    this->cur_rr_ = this->start_rr_ = this->end_rr_ = m.rr;
+    this->ramp_progress_frames_ = 0U;
+    this->ramping_ = false;
+}
+
+void ChannelRoleMixer::process_in_place(uint8_t* pcm_data, size_t frame_count, uint8_t channels,
+                                        size_t bytes_per_sample, ChannelRole target_role) {
+    if (pcm_data == nullptr || frame_count == 0 || channels != 2 || bytes_per_sample == 0 ||
+        bytes_per_sample > 4) {
+        return;
+    }
+
+    // Bit-exact fast path once settled at the target role.
+    if (!this->ramping_ && this->current_role_ == target_role) {
+        apply_channel_role_in_place(pcm_data, frame_count, channels, bytes_per_sample, target_role);
+        return;
+    }
+
+    // Start a new crossfade or smoothly redirect an in-progress crossfade from current matrix.
+    if (!this->ramping_ || this->target_role_ != target_role) {
+        const RoutingMatrix end_m = matrix_for_channel_role(target_role);
+        this->start_ll_ = this->cur_ll_;
+        this->start_lr_ = this->cur_lr_;
+        this->start_rl_ = this->cur_rl_;
+        this->start_rr_ = this->cur_rr_;
+        this->end_ll_ = end_m.ll;
+        this->end_lr_ = end_m.lr;
+        this->end_rl_ = end_m.rl;
+        this->end_rr_ = end_m.rr;
+        this->target_role_ = target_role;
+        this->ramp_progress_frames_ = 0U;
+        this->ramping_ = true;
+    }
+
+    const size_t frame_stride = bytes_per_sample * 2U;
+    const uint32_t total_ramp_frames = this->ramp_frames_ == 0U ? 1U : this->ramp_frames_;
+
+    for (size_t frame = 0; frame < frame_count; ++frame) {
+        if (!this->ramping_) {
+            // Remaining frames in this chunk can take the bit-exact steady-state fast path.
+            apply_channel_role_in_place(pcm_data + frame * frame_stride, frame_count - frame,
+                                        channels, bytes_per_sample, this->current_role_);
+            return;
+        }
+
+        this->ramp_progress_frames_++;
+        if (this->ramp_progress_frames_ >= total_ramp_frames) {
+            this->cur_ll_ = this->end_ll_;
+            this->cur_lr_ = this->end_lr_;
+            this->cur_rl_ = this->end_rl_;
+            this->cur_rr_ = this->end_rr_;
+            this->current_role_ = this->target_role_;
+            this->ramping_ = false;
+            apply_channel_role_in_place(pcm_data + frame * frame_stride, frame_count - frame,
+                                        channels, bytes_per_sample, this->current_role_);
+            return;
+        }
+
+        const double alpha =
+            static_cast<double>(this->ramp_progress_frames_) / static_cast<double>(total_ramp_frames);
+        this->cur_ll_ = this->start_ll_ + (this->end_ll_ - this->start_ll_) * alpha;
+        this->cur_lr_ = this->start_lr_ + (this->end_lr_ - this->start_lr_) * alpha;
+        this->cur_rl_ = this->start_rl_ + (this->end_rl_ - this->start_rl_) * alpha;
+        this->cur_rr_ = this->start_rr_ + (this->end_rr_ - this->start_rr_) * alpha;
+
+        uint8_t* base = pcm_data + frame * frame_stride;
+        const double left = static_cast<double>(unpack_audio_sample_to_q31(base, bytes_per_sample));
+        const double right = static_cast<double>(
+            unpack_audio_sample_to_q31(base + bytes_per_sample, bytes_per_sample));
+        const int32_t out_l = clamp_double_to_q31(this->cur_ll_ * left + this->cur_lr_ * right);
+        const int32_t out_r = clamp_double_to_q31(this->cur_rl_ * left + this->cur_rr_ * right);
+        pack_q31_as_audio_sample(out_l, base, bytes_per_sample);
+        pack_q31_as_audio_sample(out_r, base + bytes_per_sample, bytes_per_sample);
+    }
+}
+
+bool downmix_stereo_to_mono_pcm(const uint8_t* src_2ch, size_t frame_count, size_t bytes_per_sample,
+                                uint8_t* dst_1ch) {
+    if (src_2ch == nullptr || dst_1ch == nullptr || bytes_per_sample == 0U ||
+        bytes_per_sample > 4U) {
+        return false;
+    }
+    if (frame_count == 0U) {
+        return true;
+    }
+    const size_t src_frame_stride = bytes_per_sample * 2U;
+    for (size_t frame = 0; frame < frame_count; ++frame) {
+        const uint8_t* base = src_2ch + frame * src_frame_stride;
+        const int64_t left =
+            static_cast<int64_t>(unpack_audio_sample_to_q31(base, bytes_per_sample));
+        const int64_t right = static_cast<int64_t>(
+            unpack_audio_sample_to_q31(base + bytes_per_sample, bytes_per_sample));
+        const int32_t avg = static_cast<int32_t>((left + right) / 2);
+        pack_q31_as_audio_sample(avg, dst_1ch + frame * bytes_per_sample, bytes_per_sample);
+    }
+    return true;
 }
 
 bool upconvert_le_pcm_to_s32(const uint8_t* src, size_t src_bytes_per_sample, uint8_t* dst_s32,

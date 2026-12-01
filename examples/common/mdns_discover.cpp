@@ -9,6 +9,8 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <sys/select.h>
 #include <sys/socket.h>
@@ -174,6 +176,45 @@ bool matches_filter(const DiscoveredSendspinServer& srv, const std::string& filt
            to_lower_ascii(srv.instance_name).find(needle) != std::string::npos ||
            to_lower_ascii(srv.host).find(needle) != std::string::npos ||
            srv.ipv4.find(needle) != std::string::npos;
+}
+
+std::vector<struct in_addr> list_lan_multicast_ifaces() {
+    std::vector<struct in_addr> out;
+    struct ifaddrs* ifap = nullptr;
+    if (::getifaddrs(&ifap) != 0 || ifap == nullptr) {
+        return out;
+    }
+    for (struct ifaddrs* cur = ifap; cur != nullptr; cur = cur->ifa_next) {
+        if (cur->ifa_addr == nullptr || cur->ifa_addr->sa_family != AF_INET) {
+            continue;
+        }
+        const unsigned int flags = cur->ifa_flags;
+        if ((flags & IFF_UP) == 0U || (flags & IFF_MULTICAST) == 0U ||
+            (flags & IFF_LOOPBACK) != 0U || (flags & IFF_POINTOPOINT) != 0U) {
+            continue;
+        }
+        const auto* sin = reinterpret_cast<const struct sockaddr_in*>(cur->ifa_addr);
+        const uint32_t h = ntohl(sin->sin_addr.s_addr);
+        const uint8_t a = static_cast<uint8_t>((h >> 24U) & 0xFFU);
+        const uint8_t b = static_cast<uint8_t>((h >> 16U) & 0xFFU);
+        const uint8_t d = static_cast<uint8_t>(h & 0xFFU);
+        if (a == 0 || a == 127 || (a == 169 && b == 254) || (a == 198 && (b == 18 || b == 19)) ||
+            d == 0 || d == 255) {
+            continue;
+        }
+        bool dup = false;
+        for (const auto& existing : out) {
+            if (existing.s_addr == sin->sin_addr.s_addr) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) {
+            out.push_back(sin->sin_addr);
+        }
+    }
+    ::freeifaddrs(ifap);
+    return out;
 }
 
 }  // namespace
@@ -423,10 +464,19 @@ std::optional<DiscoveredSendspinServer> discover_sendspin_server_mdns(
     }
 
     const auto query_qu = build_mdns_ptr_query(std::string(SENDSPIN_SERVICE) + ".", true);
+    const auto lan_ifaces = list_lan_multicast_ifaces();
 
     auto send_queries = [&]() {
-        (void)::sendto(fd, query_qu.data(), query_qu.size(), 0,
-                       reinterpret_cast<const struct sockaddr*>(&dst), sizeof(dst));
+        if (lan_ifaces.empty()) {
+            (void)::sendto(fd, query_qu.data(), query_qu.size(), 0,
+                           reinterpret_cast<const struct sockaddr*>(&dst), sizeof(dst));
+            return;
+        }
+        for (const auto& iface_addr : lan_ifaces) {
+            (void)::setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, &iface_addr, sizeof(iface_addr));
+            (void)::sendto(fd, query_qu.data(), query_qu.size(), 0,
+                           reinterpret_cast<const struct sockaddr*>(&dst), sizeof(dst));
+        }
     };
 
     send_queries();

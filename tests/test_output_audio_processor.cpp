@@ -326,3 +326,126 @@ TEST(OutputAudioProcessorTest, DeclickConfigDefaultsFalseAndUnityFadeBridgesAcro
     EXPECT_NEAR(read_s16_le(&chunk2[0]), 5000, 100);
     EXPECT_NEAR(read_s16_le(&chunk2[479 * 4]), 10000, 20);
 }
+
+TEST(ChannelRoleMixerTest, ClickFreeCrossfadeAndMidRampRedirect) {
+    ChannelRoleMixer mixer;
+    mixer.configure(48000, 10);  // 480 frames
+    ASSERT_EQ(mixer.ramp_frames(), 480U);
+    mixer.reset(ChannelRole::LEFT);
+    EXPECT_EQ(mixer.current_role(), ChannelRole::LEFT);
+    EXPECT_FALSE(mixer.is_transitioning());
+
+    // Constant opposite-polarity stereo DC: L = +20000, R = -20000.
+    // A hard switch LEFT -> RIGHT would jump by 40000 in a single sample!
+    auto make_dc_chunk = [](size_t frames, int16_t l_val, int16_t r_val) {
+        std::vector<uint8_t> pcm(frames * 4);
+        for (size_t f = 0; f < frames; ++f) {
+            pcm[f * 4 + 0] = static_cast<uint8_t>(static_cast<uint16_t>(l_val) & 0xFFU);
+            pcm[f * 4 + 1] = static_cast<uint8_t>((static_cast<uint16_t>(l_val) >> 8U) & 0xFFU);
+            pcm[f * 4 + 2] = static_cast<uint8_t>(static_cast<uint16_t>(r_val) & 0xFFU);
+            pcm[f * 4 + 3] = static_cast<uint8_t>((static_cast<uint16_t>(r_val) >> 8U) & 0xFFU);
+        }
+        return pcm;
+    };
+
+    // 1. Steady-state LEFT must be bit-exact (L, L) = (+20000, +20000).
+    {
+        auto pcm = make_dc_chunk(64, 20000, -20000);
+        mixer.process_in_place(pcm.data(), 64, 2, 2, ChannelRole::LEFT);
+        EXPECT_FALSE(mixer.is_transitioning());
+        EXPECT_EQ(read_s16_le(&pcm[0]), 20000);
+        EXPECT_EQ(read_s16_le(&pcm[2]), 20000);
+    }
+
+    // 2. Live switch LEFT -> RIGHT over 960 frames: smooth monotonic slide, max step ~84 (not 40000).
+    {
+        auto pcm = make_dc_chunk(960, 20000, -20000);
+        mixer.process_in_place(pcm.data(), 960, 2, 2, ChannelRole::RIGHT);
+        EXPECT_FALSE(mixer.is_transitioning());
+        EXPECT_EQ(mixer.current_role(), ChannelRole::RIGHT);
+
+        int16_t prev_l = 20000;
+        int max_step = 0;
+        for (size_t f = 0; f < 480; ++f) {
+            int16_t cur_l = read_s16_le(&pcm[f * 4]);
+            int16_t cur_r = read_s16_le(&pcm[f * 4 + 2]);
+            EXPECT_EQ(cur_l, cur_r);
+            EXPECT_LE(cur_l, prev_l);
+            max_step = std::max(max_step, static_cast<int>(prev_l - cur_l));
+            prev_l = cur_l;
+        }
+        EXPECT_LT(max_step, 120) << "ChannelRoleMixer jumped abruptly during LEFT->RIGHT switch";
+        // After 480 frames, bit-exact steady-state RIGHT = (-20000, -20000).
+        EXPECT_EQ(read_s16_le(&pcm[480 * 4]), -20000);
+        EXPECT_EQ(read_s16_le(&pcm[959 * 4 + 2]), -20000);
+    }
+
+    // 3. Mid-ramp redirect: RIGHT -> STEREO for half a ramp (240 frames), then redirect to MONO.
+    {
+        auto half = make_dc_chunk(240, 20000, -20000);
+        mixer.process_in_place(half.data(), 240, 2, 2, ChannelRole::STEREO);
+        EXPECT_TRUE(mixer.is_transitioning());
+        const int16_t end_l = read_s16_le(&half[239 * 4]);
+        const int16_t end_r = read_s16_le(&half[239 * 4 + 2]);
+        // Halfway from (-20000, -20000) to (+20000, -20000) -> ~(0, -20000).
+        EXPECT_NEAR(end_l, 0, 120);
+        EXPECT_EQ(end_r, -20000);
+
+        auto next = make_dc_chunk(600, 20000, -20000);
+        mixer.process_in_place(next.data(), 600, 2, 2, ChannelRole::MONO);
+        EXPECT_FALSE(mixer.is_transitioning());
+        EXPECT_EQ(mixer.current_role(), ChannelRole::MONO);
+        // Seam continuity: first sample of redirected ramp starts right near previous chunk's end.
+        EXPECT_NEAR(read_s16_le(&next[0]), end_l, 120);
+        EXPECT_NEAR(read_s16_le(&next[2]), end_r, 120);
+        // Settled MONO of (+20000, -20000) is (0, 0).
+        EXPECT_EQ(read_s16_le(&next[500 * 4]), 0);
+        EXPECT_EQ(read_s16_le(&next[500 * 4 + 2]), 0);
+    }
+}
+
+TEST(OutputAudioProcessorTest, DownmixStereoToMonoPreservesRoutedChannelAcrossBitDepths) {
+    // 1. 16-bit: STEREO (10000, -4000) -> 3000; routed LEFT (10000, 10000) -> 10000 bit-exact.
+    {
+        std::array<uint8_t, 8> src{};
+        const std::array<int16_t, 4> samples = {10000, -4000, 10000, 10000};
+        for (size_t i = 0; i < samples.size(); ++i) {
+            const auto u = static_cast<uint16_t>(samples[i]);
+            src[i * 2] = static_cast<uint8_t>(u & 0xFFU);
+            src[i * 2 + 1] = static_cast<uint8_t>((u >> 8U) & 0xFFU);
+        }
+        std::array<uint8_t, 4> dst{};
+        ASSERT_TRUE(downmix_stereo_to_mono_pcm(src.data(), 2, 2, dst.data()));
+        EXPECT_EQ(read_s16_le(&dst[0]), 3000);
+        EXPECT_EQ(read_s16_le(&dst[2]), 10000);
+    }
+
+    // 2. 24-bit (S24_3LE) routed RIGHT (-0x123456, -0x123456) -> preserved exactly.
+    {
+        std::array<uint8_t, 6> src{};
+        const int32_t q31 = static_cast<int32_t>(static_cast<uint32_t>(-0x123456) << 8U);
+        pack_q31_as_audio_sample(q31, &src[0], 3);
+        pack_q31_as_audio_sample(q31, &src[3], 3);
+        std::array<uint8_t, 3> dst{};
+        ASSERT_TRUE(downmix_stereo_to_mono_pcm(src.data(), 1, 3, dst.data()));
+        EXPECT_EQ(unpack_audio_sample_to_q31(dst.data(), 3), q31);
+    }
+
+    // 3. 32-bit max positive values do not overflow int64 average.
+    {
+        const int32_t max_i32 = std::numeric_limits<int32_t>::max();
+        std::array<uint8_t, 8> src{};
+        pack_q31_as_audio_sample(max_i32, &src[0], 4);
+        pack_q31_as_audio_sample(max_i32, &src[4], 4);
+        std::array<uint8_t, 4> dst{};
+        ASSERT_TRUE(downmix_stereo_to_mono_pcm(src.data(), 1, 4, dst.data()));
+        EXPECT_EQ(read_s32_le(dst.data()), max_i32);
+    }
+
+    // 4. Invalid arguments fail cleanly.
+    std::array<uint8_t, 4> dummy{};
+    EXPECT_FALSE(downmix_stereo_to_mono_pcm(nullptr, 1, 2, dummy.data()));
+    EXPECT_FALSE(downmix_stereo_to_mono_pcm(dummy.data(), 1, 2, nullptr));
+    EXPECT_FALSE(downmix_stereo_to_mono_pcm(dummy.data(), 1, 0, dummy.data()));
+    EXPECT_FALSE(downmix_stereo_to_mono_pcm(dummy.data(), 1, 5, dummy.data()));
+}

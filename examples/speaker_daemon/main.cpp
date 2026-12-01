@@ -772,6 +772,7 @@ int run_alsa_probe(const std::string& device, uint32_t period_frames, uint32_t p
     const bool has_s32 = (snd_pcm_hw_params_test_format(pcm, hw, SND_PCM_FORMAT_S32_LE) == 0);
     const bool has_48k = (snd_pcm_hw_params_test_rate(pcm, hw, 48000, 0) == 0);
     const bool has_2ch = (snd_pcm_hw_params_test_channels(pcm, hw, 2) == 0);
+    const bool has_1ch = (snd_pcm_hw_params_test_channels(pcm, hw, 1) == 0);
 
     unsigned int min_rate = 0, max_rate = 0;
     unsigned int min_ch = 0, max_ch = 0;
@@ -791,7 +792,8 @@ int run_alsa_probe(const std::string& device, uint32_t period_frames, uint32_t p
            has_s24 ? "YES" : "NO", has_s32 ? "YES" : "NO");
     printf("sample_rate      : [%u .. %u] Hz (48000Hz=%s)\n", min_rate, max_rate,
            has_48k ? "YES" : "NO");
-    printf("channels         : [%u .. %u] (2ch=%s)\n", min_ch, max_ch, has_2ch ? "YES" : "NO");
+    printf("channels         : [%u .. %u] (2ch=%s, 1ch=%s)\n", min_ch, max_ch,
+           has_2ch ? "YES" : "NO", has_1ch ? "YES" : "NO");
     printf("period_size      : [%lu .. %lu] frames\n", static_cast<unsigned long>(min_period),
            static_cast<unsigned long>(max_period));
     printf("buffer_size      : [%lu .. %lu] frames\n", static_cast<unsigned long>(min_buf),
@@ -803,6 +805,7 @@ int run_alsa_probe(const std::string& device, uint32_t period_frames, uint32_t p
     const size_t chosen_bps =
         (chosen_fmt == SND_PCM_FORMAT_S32_LE) ? 4U
                                               : ((chosen_fmt == SND_PCM_FORMAT_S24_3LE) ? 3U : 2U);
+    const uint8_t chosen_ch = has_2ch ? 2U : (has_1ch ? 1U : 2U);
 
     unsigned int actual_rate = 48000;
     snd_pcm_uframes_t actual_period = period_frames == 0 ? 768U : period_frames;
@@ -811,7 +814,7 @@ int run_alsa_probe(const std::string& device, uint32_t period_frames, uint32_t p
 
     rc = snd_pcm_hw_params_set_access(pcm, hw, SND_PCM_ACCESS_RW_INTERLEAVED);
     if (rc >= 0) rc = snd_pcm_hw_params_set_format(pcm, hw, chosen_fmt);
-    if (rc >= 0) rc = snd_pcm_hw_params_set_channels(pcm, hw, 2);
+    if (rc >= 0) rc = snd_pcm_hw_params_set_channels(pcm, hw, chosen_ch);
     if (rc >= 0) rc = snd_pcm_hw_params_set_rate_near(pcm, hw, &actual_rate, nullptr);
     if (rc >= 0) rc = snd_pcm_hw_params_set_period_size_near(pcm, hw, &actual_period, nullptr);
     if (rc >= 0) rc = snd_pcm_hw_params_set_buffer_size_near(pcm, hw, &actual_buf);
@@ -823,13 +826,13 @@ int run_alsa_probe(const std::string& device, uint32_t period_frames, uint32_t p
         return 1;
     }
 
-    printf("configured       : %s %uHz 2ch period=%lu buffer=%lu\n", alsa_format_name(chosen_fmt),
-           actual_rate, static_cast<unsigned long>(actual_period),
-           static_cast<unsigned long>(actual_buf));
+    printf("configured       : %s %uHz %uch%s period=%lu buffer=%lu\n", alsa_format_name(chosen_fmt),
+           actual_rate, chosen_ch, (chosen_ch == 1U ? " (1ch mono fallback)" : ""),
+           static_cast<unsigned long>(actual_period), static_cast<unsigned long>(actual_buf));
 
     AlsaPlayoutAdapter adapter(AlsaPlayoutAdapter::Config{
         .pcm = pcm,
-        .channels = 2,
+        .channels = chosen_ch,
         .bytes_per_sample = static_cast<uint16_t>(chosen_bps),
         .write_timeout_ms = 200,
         .timestamp_error_bound_us = 1000,
@@ -842,7 +845,8 @@ int run_alsa_probe(const std::string& device, uint32_t period_frames, uint32_t p
     rc = snd_pcm_prepare(pcm);
     if (rc >= 0) {
         adapter.reset(1);
-        std::vector<uint8_t> silence(static_cast<size_t>(actual_period) * 2U * chosen_bps, 0);
+        std::vector<uint8_t> silence(
+            static_cast<size_t>(actual_period) * static_cast<size_t>(chosen_ch) * chosen_bps, 0);
         const snd_pcm_sframes_t w1 = adapter.write_interleaved(silence.data(), actual_period);
         const snd_pcm_sframes_t w2 = adapter.write_interleaved(silence.data(), actual_period);
         auto obs = adapter.poll_status();
@@ -957,44 +961,61 @@ public:
 
         snd_pcm_format_t chosen_format = SND_PCM_FORMAT_UNKNOWN;
         size_t chosen_hw_bps = 0;
+        uint8_t chosen_hw_channels = 0;
         unsigned int actual_rate = rate;
         snd_pcm_uframes_t period = this->period_frames_;
         snd_pcm_uframes_t buffer = period * this->period_count_;
 
-        for (const auto& [cand_fmt, cand_bps] : candidates) {
-            if (cand_bps < input_bps) {
-                continue;  // Never downconvert bit depth in AlsaSink.
+        // Try native stream channel count first; if 2ch hardware config is rejected (e.g. mono-only
+        // I2S speaker board on raw hw:), fall back to 1ch hardware output with upstream-routed
+        // stereo-to-mono downmix.
+        std::vector<uint8_t> channel_candidates;
+        channel_candidates.push_back(ch);
+        if (ch == 2U) {
+            channel_candidates.push_back(1U);
+        }
+
+        for (uint8_t cand_ch : channel_candidates) {
+            for (const auto& [cand_fmt, cand_bps] : candidates) {
+                if (cand_bps < input_bps) {
+                    continue;  // Never downconvert bit depth in AlsaSink.
+                }
+                snd_pcm_hw_params_t* hw = nullptr;
+                snd_pcm_hw_params_alloca(&hw);
+                rc = snd_pcm_hw_params_any(this->pcm_, hw);
+                if (rc >= 0) {
+                    rc = snd_pcm_hw_params_set_access(this->pcm_, hw,
+                                                      SND_PCM_ACCESS_RW_INTERLEAVED);
+                }
+                if (rc >= 0) {
+                    rc = snd_pcm_hw_params_set_format(this->pcm_, hw, cand_fmt);
+                }
+                if (rc >= 0) {
+                    rc = snd_pcm_hw_params_set_channels(this->pcm_, hw, cand_ch);
+                }
+                actual_rate = rate;
+                if (rc >= 0) {
+                    rc = snd_pcm_hw_params_set_rate_near(this->pcm_, hw, &actual_rate, nullptr);
+                }
+                period = this->period_frames_;
+                if (rc >= 0) {
+                    rc = snd_pcm_hw_params_set_period_size_near(this->pcm_, hw, &period, nullptr);
+                }
+                buffer = period * this->period_count_;
+                if (rc >= 0) {
+                    rc = snd_pcm_hw_params_set_buffer_size_near(this->pcm_, hw, &buffer);
+                }
+                if (rc >= 0) {
+                    rc = snd_pcm_hw_params(this->pcm_, hw);
+                }
+                if (rc >= 0) {
+                    chosen_format = cand_fmt;
+                    chosen_hw_bps = cand_bps;
+                    chosen_hw_channels = cand_ch;
+                    break;
+                }
             }
-            snd_pcm_hw_params_t* hw = nullptr;
-            snd_pcm_hw_params_alloca(&hw);
-            rc = snd_pcm_hw_params_any(this->pcm_, hw);
-            if (rc >= 0) {
-                rc = snd_pcm_hw_params_set_access(this->pcm_, hw, SND_PCM_ACCESS_RW_INTERLEAVED);
-            }
-            if (rc >= 0) {
-                rc = snd_pcm_hw_params_set_format(this->pcm_, hw, cand_fmt);
-            }
-            if (rc >= 0) {
-                rc = snd_pcm_hw_params_set_channels(this->pcm_, hw, ch);
-            }
-            actual_rate = rate;
-            if (rc >= 0) {
-                rc = snd_pcm_hw_params_set_rate_near(this->pcm_, hw, &actual_rate, nullptr);
-            }
-            period = this->period_frames_;
-            if (rc >= 0) {
-                rc = snd_pcm_hw_params_set_period_size_near(this->pcm_, hw, &period, nullptr);
-            }
-            buffer = period * this->period_count_;
-            if (rc >= 0) {
-                rc = snd_pcm_hw_params_set_buffer_size_near(this->pcm_, hw, &buffer);
-            }
-            if (rc >= 0) {
-                rc = snd_pcm_hw_params(this->pcm_, hw);
-            }
-            if (rc >= 0) {
-                chosen_format = cand_fmt;
-                chosen_hw_bps = cand_bps;
+            if (chosen_hw_bps > 0) {
                 break;
             }
         }
@@ -1024,17 +1045,22 @@ public:
         }
 
         this->channels_ = ch;
+        this->hw_channels_ = chosen_hw_channels;
         this->input_bytes_per_sample_ = input_bps;
         this->input_bytes_per_frame_ = static_cast<size_t>(ch) * input_bps;
         this->hw_bytes_per_sample_ = chosen_hw_bps;
+        this->downmix_to_mono_ = (ch == 2U && chosen_hw_channels == 1U);
         this->upconvert_to_s32_ = (chosen_format == SND_PCM_FORMAT_S32_LE && input_bps < 4U);
+        if (this->downmix_to_mono_) {
+            this->downmix_buf_.reserve(static_cast<size_t>(buffer) * input_bps);
+        }
         if (this->upconvert_to_s32_) {
-            this->upconvert_buf_.reserve(static_cast<size_t>(buffer) * ch * 4U);
+            this->upconvert_buf_.reserve(static_cast<size_t>(buffer) * chosen_hw_channels * 4U);
         }
 
         this->adapter_ = std::make_unique<AlsaPlayoutAdapter>(AlsaPlayoutAdapter::Config{
             .pcm = this->pcm_,
-            .channels = ch,
+            .channels = chosen_hw_channels,
             .bytes_per_sample = static_cast<uint16_t>(chosen_hw_bps),
             .write_timeout_ms = 100,
             .timestamp_error_bound_us = 1000,
@@ -1071,8 +1097,10 @@ public:
         this->opened_input_bps_ = input_bps;
         this->idle_close_pending_ = false;
         fprintf(stderr,
-                "[alsa] opened '%s': %uHz %uch %u-bit -> %s%s period=%lu buffer=%lu start_threshold=%lu tstamp=%s\n",
-                this->device_.c_str(), actual_rate, ch, bits, alsa_format_name(chosen_format),
+                "[alsa] opened '%s': %uHz %uch->%uch %u-bit -> %s%s%s period=%lu buffer=%lu start_threshold=%lu tstamp=%s\n",
+                this->device_.c_str(), actual_rate, ch, chosen_hw_channels, bits,
+                alsa_format_name(chosen_format),
+                this->downmix_to_mono_ ? " (1ch-downmix)" : "",
                 this->upconvert_to_s32_ ? " (upconvert)" : "", static_cast<unsigned long>(period),
                 static_cast<unsigned long>(buffer), static_cast<unsigned long>(start_threshold),
                 alsa_timestamp_domain_to_cstr(this->adapter_->timestamp_domain()));
@@ -1094,11 +1122,20 @@ public:
         }
 
         const uint8_t* tx_ptr = data;
+        if (this->downmix_to_mono_) {
+            this->downmix_buf_.resize(static_cast<size_t>(frames) * this->input_bytes_per_sample_);
+            if (!downmix_stereo_to_mono_pcm(data, static_cast<size_t>(frames),
+                                            this->input_bytes_per_sample_,
+                                            this->downmix_buf_.data())) {
+                return 0;
+            }
+            tx_ptr = this->downmix_buf_.data();
+        }
         if (this->upconvert_to_s32_) {
             const size_t total_samples =
-                static_cast<size_t>(frames) * static_cast<size_t>(this->channels_);
+                static_cast<size_t>(frames) * static_cast<size_t>(this->hw_channels_);
             this->upconvert_buf_.resize(total_samples * 4U);
-            if (!upconvert_le_pcm_to_s32(data, this->input_bytes_per_sample_,
+            if (!upconvert_le_pcm_to_s32(tx_ptr, this->input_bytes_per_sample_,
                                          this->upconvert_buf_.data(), total_samples)) {
                 return 0;
             }
@@ -1169,13 +1206,17 @@ private:
     void close_locked() {
         this->adapter_.reset();
         if (this->pcm_ != nullptr) {
-            snd_pcm_drop(this->pcm_);
+            // Note: snd_pcm_close() already drops any active stream internally; calling
+            // snd_pcm_drop() right before snd_pcm_close() triggers a double-free inside
+            // vendor extplug/ioplug modules such as Rockchip's libasound_module_pcm_rkstudio.so.
             snd_pcm_close(this->pcm_);
             this->pcm_ = nullptr;
         }
         this->opened_rate_ = 0;
         this->opened_channels_ = 0;
         this->opened_input_bps_ = 0;
+        this->hw_channels_ = 2;
+        this->downmix_to_mono_ = false;
         this->idle_close_pending_ = false;
     }
 
@@ -1195,10 +1236,13 @@ private:
     bool idle_close_pending_{false};
     std::chrono::steady_clock::time_point idle_since_{};
     uint8_t channels_{2};
+    uint8_t hw_channels_{2};
     size_t input_bytes_per_sample_{2};
     size_t input_bytes_per_frame_{4};
     size_t hw_bytes_per_sample_{2};
+    bool downmix_to_mono_{false};
     bool upconvert_to_s32_{false};
+    std::vector<uint8_t> downmix_buf_{};
     std::vector<uint8_t> upconvert_buf_{};
     std::atomic<bool> rt_applied_{false};
     std::atomic<uint64_t> total_written_frames_{0};
