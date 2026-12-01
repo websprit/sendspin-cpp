@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "../examples/common/period_frame_queue.h"
 #include "audio_utils.h"
 #include "player_role_impl.h"
 #include "protocol_messages.h"
@@ -23,7 +24,9 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
+#include <thread>
 #include <vector>
 
 using namespace sendspin;
@@ -494,4 +497,63 @@ TEST(OutputAudioProcessorTest, S32DomainLowVolumePreservesPrecisionOverS16) {
     }
     // S32-domain scaling quantization error must be orders of magnitude smaller than S16-domain.
     EXPECT_LT(err32_sq * 1e6, err16_sq);
+}
+
+TEST(PeriodFrameQueueTest, Rechunks960ToExact768BitExactlyAndClearsOnUnderrun) {
+    constexpr size_t kFrameBytes = 8;  // stereo S32_LE
+    constexpr size_t kPeriod = 768;
+    constexpr size_t kProducerChunk = 960;
+    constexpr size_t kTotalChunks = 40;  // 38,400 frames = 50 exact 768-frame periods
+
+    PeriodFrameQueue q;
+    q.reset(kPeriod * 4U, kFrameBytes);
+
+    std::vector<uint32_t> received;
+    received.reserve(kTotalChunks * kProducerChunk);
+    size_t pop_calls = 0;
+
+    std::thread consumer([&]() {
+        std::vector<uint8_t> block(kPeriod * kFrameBytes);
+        while (q.pop_exact_frames(block.data(), kPeriod, 50)) {
+            pop_calls++;
+            for (size_t i = 0; i < kPeriod; ++i) {
+                uint32_t seq = 0;
+                std::memcpy(&seq, block.data() + i * kFrameBytes, sizeof(seq));
+                received.push_back(seq);
+            }
+        }
+    });
+
+    uint32_t seq = 0;
+    std::vector<uint8_t> in_chunk(kProducerChunk * kFrameBytes);
+    for (size_t c = 0; c < kTotalChunks; ++c) {
+        for (size_t i = 0; i < kProducerChunk; ++i) {
+            std::memcpy(in_chunk.data() + i * kFrameBytes, &seq, sizeof(seq));
+            std::memcpy(in_chunk.data() + i * kFrameBytes + 4, &seq, sizeof(seq));
+            seq++;
+        }
+        size_t offset = 0;
+        while (offset < kProducerChunk) {
+            const size_t n = q.push_frames(in_chunk.data() + offset * kFrameBytes,
+                                           kProducerChunk - offset, 50);
+            ASSERT_GT(n, 0U);
+            offset += n;
+        }
+    }
+    q.set_draining();
+    consumer.join();
+
+    ASSERT_EQ(pop_calls, (kTotalChunks * kProducerChunk) / kPeriod);
+    ASSERT_EQ(received.size(), kTotalChunks * kProducerChunk);
+    for (uint32_t i = 0; i < received.size(); ++i) {
+        ASSERT_EQ(received[i], i) << "Mismatch at frame " << i;
+    }
+
+    // Verify clear() drops stale partial period immediately on underrun recovery.
+    q.reset(kPeriod * 4U, kFrameBytes);
+    std::vector<uint8_t> partial(300 * kFrameBytes, 0xAB);
+    EXPECT_EQ(q.push_frames(partial.data(), 300, 10), 300U);
+    EXPECT_EQ(q.queued_frames(), 300U);
+    q.clear();
+    EXPECT_EQ(q.queued_frames(), 0U);
 }

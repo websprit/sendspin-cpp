@@ -266,6 +266,15 @@ bool upconvert_le_pcm_to_s32(const uint8_t* src, size_t src_bytes_per_sample, ui
         }
         return true;
     }
+    if (src_bytes_per_sample == 2U) {
+        for (size_t i = 0; i < sample_count; ++i) {
+            int16_t s16 = 0;
+            std::memcpy(&s16, src + i * 2U, 2U);
+            const int32_t q31 = static_cast<int32_t>(static_cast<uint32_t>(static_cast<int32_t>(s16)) << 16U);
+            std::memcpy(dst_s32 + i * 4U, &q31, 4U);
+        }
+        return true;
+    }
     for (size_t i = 0; i < sample_count; ++i) {
         const int32_t q31 = unpack_audio_sample_to_q31(src + i * src_bytes_per_sample,
                                                        src_bytes_per_sample);
@@ -346,6 +355,22 @@ void OutputGainRamp::process_in_place(uint8_t* pcm_data, size_t frame_count, uin
             return;
         }
         const size_t total_samples = frame_count * static_cast<size_t>(channels);
+        if (bytes_per_sample == 4U) {
+            // Steady-state Q31 integer fixed-point fast path for S32_LE (avoids per-sample
+            // double/llround overhead on 32-bit ARM while retaining >30-bit precision).
+            const int64_t gain_q31 = static_cast<int64_t>(
+                std::llround(static_cast<double>(target_gain) * 2147483648.0));
+            constexpr int64_t MIN_I32 = static_cast<int64_t>(std::numeric_limits<int32_t>::min());
+            constexpr int64_t MAX_I32 = static_cast<int64_t>(std::numeric_limits<int32_t>::max());
+            for (size_t i = 0; i < total_samples; ++i) {
+                int32_t sample = 0;
+                std::memcpy(&sample, pcm_data + i * 4U, 4U);
+                const int64_t scaled = (static_cast<int64_t>(sample) * gain_q31 + (1LL << 30)) >> 31;
+                const int32_t out = static_cast<int32_t>(std::clamp<int64_t>(scaled, MIN_I32, MAX_I32));
+                std::memcpy(pcm_data + i * 4U, &out, 4U);
+            }
+            return;
+        }
         for (size_t i = 0; i < total_samples; ++i) {
             uint8_t* slot = pcm_data + i * bytes_per_sample;
             const int32_t sample = unpack_audio_sample_to_q31(slot, bytes_per_sample);

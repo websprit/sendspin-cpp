@@ -22,6 +22,7 @@
 #endif
 #ifdef SENDSPIN_HAS_ALSA
 #include "alsa_playout_adapter.h"
+#include "period_frame_queue.h"
 #include <alsa/asoundlib.h>
 #endif
 
@@ -906,7 +907,7 @@ public:
         if (this->pcm_ != nullptr && this->adapter_ && rate == this->opened_rate_ &&
             ch == this->opened_channels_ && input_bps == this->opened_input_bps_) {
             this->idle_close_pending_.store(false, std::memory_order_release);
-            this->period_accum_frames_ = 0;
+            this->stop_writer_locked(false);
             const snd_pcm_state_t st = snd_pcm_state(this->pcm_);
             if (st != SND_PCM_STATE_PREPARED && st != SND_PCM_STATE_RUNNING) {
                 const int prc = snd_pcm_prepare(this->pcm_);
@@ -916,6 +917,7 @@ public:
                     this->close_locked();
                 } else {
                     this->adapter_->reset(this->player_.playout_generation());
+                    this->start_writer_locked();
                     fprintf(stderr,
                             "[alsa] reusing open '%s' (%uHz %uch %u-bit) for seamless transition\n",
                             this->device_.c_str(), rate, ch, bits);
@@ -923,6 +925,7 @@ public:
                 }
             } else {
                 this->adapter_->reset(this->player_.playout_generation());
+                this->start_writer_locked();
                 fprintf(stderr,
                         "[alsa] reusing open '%s' (%uHz %uch %u-bit) for seamless transition\n",
                         this->device_.c_str(), rate, ch, bits);
@@ -1039,7 +1042,7 @@ public:
 
         snd_pcm_sw_params_t* sw = nullptr;
         snd_pcm_sw_params_alloca(&sw);
-        const snd_pcm_uframes_t start_threshold = std::min(buffer, period * 2U);
+        const snd_pcm_uframes_t start_threshold = std::min(buffer, period * 3U);
         rc = snd_pcm_sw_params_current(this->pcm_, sw);
         if (rc >= 0) {
             rc = snd_pcm_sw_params_set_start_threshold(this->pcm_, sw, start_threshold);
@@ -1072,9 +1075,6 @@ public:
         } else if (this->software_volume_enabled_) {
             this->gain_buf_.reserve(static_cast<size_t>(buffer) * chosen_hw_channels * chosen_hw_bps);
         }
-        this->period_accum_buf_.assign(
-            static_cast<size_t>(this->actual_period_frames_) * this->hw_bytes_per_frame_, 0U);
-        this->period_accum_frames_ = 0;
         this->gain_ramp_.configure(actual_rate);
         if (!this->gain_ramp_initialized_) {
             const float init_gain = compute_output_target_gain(
@@ -1094,6 +1094,7 @@ public:
                 [this](const PlayoutObservation& obs) {
                     if (obs.underrun) {
                         this->total_underruns_.fetch_add(1, std::memory_order_relaxed);
+                        this->frame_queue_.clear();
                     }
                     if (obs.frames_played > 0) {
                         this->total_observed_frames_.fetch_add(obs.frames_played,
@@ -1122,6 +1123,7 @@ public:
         this->opened_channels_ = ch;
         this->opened_input_bps_ = input_bps;
         this->idle_close_pending_.store(false, std::memory_order_release);
+        this->start_writer_locked();
         fprintf(stderr,
                 "[alsa] opened '%s': %uHz %uch->%uch %u-bit -> %s%s%s sw_vol_sink=%d period=%lu buffer=%lu start_threshold=%lu tstamp=%s\n",
                 this->device_.c_str(), actual_rate, ch, chosen_hw_channels, bits,
@@ -1134,12 +1136,13 @@ public:
         return true;
     }
 
-    size_t write(const uint8_t* data, size_t len, uint32_t /*timeout_ms*/) {
+    size_t write(const uint8_t* data, size_t len, uint32_t timeout_ms) {
         if (!this->rt_applied_.exchange(true, std::memory_order_acq_rel)) {
-            apply_realtime_audio_priority(this->rt_priority_);
+            const int producer_prio =
+                (this->rt_priority_ > 1) ? (this->rt_priority_ - 1) : this->rt_priority_;
+            apply_realtime_audio_priority(producer_prio);
         }
-        std::lock_guard<std::mutex> lock(this->mu_);
-        if (this->pcm_ == nullptr || !this->adapter_ || data == nullptr ||
+        if (!this->accepting_writes_.load(std::memory_order_acquire) || data == nullptr ||
             this->input_bytes_per_frame_ == 0) {
             return 0;
         }
@@ -1191,80 +1194,17 @@ public:
             }
         }
 
-        // Submit to ALSA strictly in exact `actual_period_frames_` chunks (e.g. 768 frames) so
-        // vendor extplug DSPs like Rockchip RKStudio (WBT711_music.bin) never receive unaligned
-        // 960-frame writes that corrupt their internal processing buffer.
-        const snd_pcm_uframes_t period = this->actual_period_frames_;
-        const size_t hw_bpf = this->hw_bytes_per_frame_;
-        if (period == 0 || hw_bpf == 0) {
-            return 0;
-        }
-
-        snd_pcm_uframes_t src_offset = 0;
-        snd_pcm_uframes_t remaining = frames;
-        while (remaining > 0) {
-            if (this->period_accum_frames_ > 0) {
-                const snd_pcm_uframes_t space = period - this->period_accum_frames_;
-                const snd_pcm_uframes_t take = std::min(space, remaining);
-                std::memcpy(this->period_accum_buf_.data() +
-                                static_cast<size_t>(this->period_accum_frames_) * hw_bpf,
-                            tx_ptr + static_cast<size_t>(src_offset) * hw_bpf,
-                            static_cast<size_t>(take) * hw_bpf);
-                this->period_accum_frames_ += take;
-                src_offset += take;
-                remaining -= take;
-                if (this->period_accum_frames_ == period) {
-                    const snd_pcm_sframes_t written =
-                        this->adapter_->write_interleaved(this->period_accum_buf_.data(), period);
-                    if (written <= 0) {
-                        this->period_accum_frames_ -= take;
-                        src_offset -= take;
-                        break;
-                    }
-                    this->total_written_frames_.fetch_add(static_cast<uint64_t>(written),
-                                                          std::memory_order_relaxed);
-                    if (static_cast<snd_pcm_uframes_t>(written) < period) {
-                        const snd_pcm_uframes_t leftover =
-                            period - static_cast<snd_pcm_uframes_t>(written);
-                        std::memmove(this->period_accum_buf_.data(),
-                                     this->period_accum_buf_.data() +
-                                         static_cast<size_t>(written) * hw_bpf,
-                                     static_cast<size_t>(leftover) * hw_bpf);
-                        this->period_accum_frames_ = leftover;
-                        break;
-                    }
-                    this->period_accum_frames_ = 0;
-                }
-            } else if (remaining >= period) {
-                const snd_pcm_sframes_t written = this->adapter_->write_interleaved(
-                    tx_ptr + static_cast<size_t>(src_offset) * hw_bpf, period);
-                if (written <= 0) {
-                    break;
-                }
-                this->total_written_frames_.fetch_add(static_cast<uint64_t>(written),
-                                                      std::memory_order_relaxed);
-                src_offset += static_cast<snd_pcm_uframes_t>(written);
-                remaining -= static_cast<snd_pcm_uframes_t>(written);
-                if (static_cast<snd_pcm_uframes_t>(written) < period) {
-                    break;
-                }
-            } else {
-                std::memcpy(this->period_accum_buf_.data(),
-                            tx_ptr + static_cast<size_t>(src_offset) * hw_bpf,
-                            static_cast<size_t>(remaining) * hw_bpf);
-                this->period_accum_frames_ = remaining;
-                src_offset += remaining;
-                remaining = 0;
-            }
-        }
-        return static_cast<size_t>(src_offset) * this->input_bytes_per_frame_;
+        const uint32_t wait_ms = std::max<uint32_t>(timeout_ms, 25U);
+        const size_t pushed_frames =
+            this->frame_queue_.push_frames(tx_ptr, static_cast<size_t>(frames), wait_ms);
+        return pushed_frames * this->input_bytes_per_frame_;
     }
 
     /// @brief Graceful stream end: drain trailing hardware frames cleanly and hold ALSA open for
     /// idle_close_sec_ so consecutive tracks avoid PA mute-pin pop/click.
     void end_stream() {
         std::lock_guard<std::mutex> lock(this->mu_);
-        this->period_accum_frames_ = 0;
+        this->stop_writer_locked(true);
         if (this->pcm_ == nullptr) {
             return;
         }
@@ -1316,7 +1256,54 @@ public:
     }
 
 private:
+    void start_writer_locked() {
+        this->stop_writer_locked(false);
+        const size_t queue_frames =
+            std::max<size_t>(static_cast<size_t>(this->actual_period_frames_) * 4U, 2048U);
+        this->frame_queue_.reset(queue_frames, this->hw_bytes_per_frame_);
+        this->writer_chunk_buf_.assign(
+            static_cast<size_t>(this->actual_period_frames_) * this->hw_bytes_per_frame_, 0U);
+        this->accepting_writes_.store(true, std::memory_order_release);
+        this->writer_thread_ = std::thread([this]() { this->writer_loop(); });
+    }
+
+    void stop_writer_locked(bool drain) {
+        this->accepting_writes_.store(false, std::memory_order_release);
+        if (drain) {
+            this->frame_queue_.set_draining();
+        } else {
+            this->frame_queue_.stop();
+        }
+        if (this->writer_thread_.joinable()) {
+            this->writer_thread_.join();
+        }
+    }
+
+    void writer_loop() {
+        apply_realtime_audio_priority(this->rt_priority_);
+        const snd_pcm_uframes_t period = this->actual_period_frames_;
+        while (!this->frame_queue_.is_stopped()) {
+            if (!this->frame_queue_.pop_exact_frames(this->writer_chunk_buf_.data(),
+                                                     static_cast<size_t>(period), 25U)) {
+                if (this->frame_queue_.is_draining() || this->frame_queue_.is_stopped()) {
+                    break;
+                }
+                continue;
+            }
+            if (!this->adapter_) {
+                break;
+            }
+            const snd_pcm_sframes_t written =
+                this->adapter_->write_interleaved(this->writer_chunk_buf_.data(), period);
+            if (written > 0) {
+                this->total_written_frames_.fetch_add(static_cast<uint64_t>(written),
+                                                      std::memory_order_relaxed);
+            }
+        }
+    }
+
     void close_locked() {
+        this->stop_writer_locked(false);
         this->adapter_.reset();
         if (this->pcm_ != nullptr) {
             // Note: snd_pcm_close() already drops any active stream internally; calling
@@ -1332,7 +1319,6 @@ private:
         this->hw_bytes_per_sample_ = 4;
         this->hw_bytes_per_frame_ = 8;
         this->actual_period_frames_ = 768;
-        this->period_accum_frames_ = 0;
         this->downmix_to_mono_ = false;
         this->gain_ramp_initialized_ = false;
         this->idle_close_pending_.store(false, std::memory_order_release);
@@ -1353,6 +1339,7 @@ private:
     uint8_t opened_channels_{0};
     size_t opened_input_bps_{0};
     std::atomic<bool> idle_close_pending_{false};
+    std::atomic<bool> accepting_writes_{false};
     std::chrono::steady_clock::time_point idle_since_{};
     uint8_t channels_{2};
     uint8_t hw_channels_{2};
@@ -1366,8 +1353,9 @@ private:
     std::vector<uint8_t> downmix_buf_{};
     std::vector<uint8_t> upconvert_buf_{};
     std::vector<uint8_t> gain_buf_{};
-    std::vector<uint8_t> period_accum_buf_{};
-    snd_pcm_uframes_t period_accum_frames_{0};
+    PeriodFrameQueue frame_queue_{};
+    std::vector<uint8_t> writer_chunk_buf_{};
+    std::thread writer_thread_{};
     OutputGainRamp gain_ramp_{};
     bool gain_ramp_initialized_{false};
     std::atomic<bool> rt_applied_{false};
