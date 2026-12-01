@@ -167,6 +167,8 @@ static void poll_linux_keys(int input_fd, sendspin_t* ctx, demo_state_t* st, int
             int crc = sendspin_send_media_command(ctx, SENDSPIN_CMD_TOGGLE_PLAY_PAUSE);
             printf("[KEY] PLAY_PAUSE -> rc=%d\n", crc);
             fflush(stdout);
+        } else if (ev.code == BTN_TOUCH || ev.code == BTN_TOOL_FINGER) {
+            /* Capacitive touch controllers emit BTN_TOUCH alongside key events; ignore silently. */
         } else if (ev.value == 1) {
             printf("[KEY] unhandled keycode=%u\n", (unsigned)ev.code);
             fflush(stdout);

@@ -904,7 +904,7 @@ public:
         // to avoid toggling the amplifier PA mute pin (eliminating pop/click on track changes).
         if (this->pcm_ != nullptr && this->adapter_ && rate == this->opened_rate_ &&
             ch == this->opened_channels_ && input_bps == this->opened_input_bps_) {
-            this->idle_close_pending_ = false;
+            this->idle_close_pending_.store(false, std::memory_order_release);
             const snd_pcm_state_t st = snd_pcm_state(this->pcm_);
             if (st != SND_PCM_STATE_PREPARED && st != SND_PCM_STATE_RUNNING) {
                 const int prc = snd_pcm_prepare(this->pcm_);
@@ -1095,7 +1095,7 @@ public:
         this->opened_rate_ = actual_rate;
         this->opened_channels_ = ch;
         this->opened_input_bps_ = input_bps;
-        this->idle_close_pending_ = false;
+        this->idle_close_pending_.store(false, std::memory_order_release);
         fprintf(stderr,
                 "[alsa] opened '%s': %uHz %uch->%uch %u-bit -> %s%s%s period=%lu buffer=%lu start_threshold=%lu tstamp=%s\n",
                 this->device_.c_str(), actual_rate, ch, chosen_hw_channels, bits,
@@ -1165,14 +1165,17 @@ public:
             this->close_locked();
             return;
         }
-        this->idle_close_pending_ = true;
         this->idle_since_ = std::chrono::steady_clock::now();
+        this->idle_close_pending_.store(true, std::memory_order_release);
     }
 
     /// @brief Releases ALSA hardware once idle timeout expires after stream/end.
     void poll_idle_close() {
+        if (!this->idle_close_pending_.load(std::memory_order_acquire)) {
+            return;
+        }
         std::lock_guard<std::mutex> lock(this->mu_);
-        if (!this->idle_close_pending_ || this->pcm_ == nullptr) {
+        if (!this->idle_close_pending_.load(std::memory_order_acquire) || this->pcm_ == nullptr) {
             return;
         }
         const double idle_sec =
@@ -1217,7 +1220,7 @@ private:
         this->opened_input_bps_ = 0;
         this->hw_channels_ = 2;
         this->downmix_to_mono_ = false;
-        this->idle_close_pending_ = false;
+        this->idle_close_pending_.store(false, std::memory_order_release);
     }
 
     PlayerRole& player_;
@@ -1233,7 +1236,7 @@ private:
     uint32_t opened_rate_{0};
     uint8_t opened_channels_{0};
     size_t opened_input_bps_{0};
-    bool idle_close_pending_{false};
+    std::atomic<bool> idle_close_pending_{false};
     std::chrono::steady_clock::time_point idle_since_{};
     uint8_t channels_{2};
     uint8_t hw_channels_{2};
