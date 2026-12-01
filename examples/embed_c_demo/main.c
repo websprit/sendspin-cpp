@@ -182,7 +182,9 @@ static void print_usage(const char* argv0) {
            "  --server <url|auto>   Server WS URL or 'auto' for mDNS (default: auto)\n"
            "  --id <client_id>      Stable client ID (default: embed-c-demo)\n"
            "  --name <name>         Friendly speaker name (default: Embed C Demo)\n"
+           "  --codec <opus|flac|pcm> Preferred audio codec (default: opus)\n"
            "  --alsa <device>       ALSA PCM device (default: default)\n"
+           "  --alsa-format <mode>  ALSA format: auto|s32|s24_3le|s16 (default: auto)\n"
            "  --volume <0..100>     Initial software volume (default: 20)\n"
            "  --vol-step <1..25>    Volume step per button press (default: 5)\n"
            "  --rt-priority <0..99> Linux SCHED_FIFO priority for audio thread (default: 50)\n"
@@ -217,8 +219,12 @@ int main(int argc, char** argv) {
             cfg.client_id = argv[++i];
         } else if (strcmp(argv[i], "--name") == 0 && i + 1 < argc) {
             cfg.friendly_name = argv[++i];
+        } else if (strcmp(argv[i], "--codec") == 0 && i + 1 < argc) {
+            cfg.preferred_codec = argv[++i];
         } else if (strcmp(argv[i], "--alsa") == 0 && i + 1 < argc) {
             cfg.alsa_device = argv[++i];
+        } else if (strcmp(argv[i], "--alsa-format") == 0 && i + 1 < argc) {
+            cfg.alsa_format = argv[++i];
         } else if (strcmp(argv[i], "--volume") == 0 && i + 1 < argc) {
             int v = atoi(argv[++i]);
             if (v < 0) v = 0;

@@ -449,3 +449,49 @@ TEST(OutputAudioProcessorTest, DownmixStereoToMonoPreservesRoutedChannelAcrossBi
     EXPECT_FALSE(downmix_stereo_to_mono_pcm(dummy.data(), 1, 0, dummy.data()));
     EXPECT_FALSE(downmix_stereo_to_mono_pcm(dummy.data(), 1, 5, dummy.data()));
 }
+
+TEST(OutputAudioProcessorTest, S32DomainLowVolumePreservesPrecisionOverS16) {
+    // At 15% UI volume (~0.0581 gain, -24.7 dB), scaling a quiet 16-bit sine wave (amp = 64 LSB)
+    // in the S16 domain collapses it to only ~3 quantization levels, whereas upconverting to S32_LE
+    // first and applying OutputGainRamp in the 32-bit domain preserves > 18 bits of fractional
+    // resolution in the lower 16 bits.
+    constexpr size_t frames = 256;
+    constexpr float gain_15 = 0.05809475f;  // (0.15)^1.5
+    std::vector<uint8_t> s16_src(frames * 2);
+    for (size_t i = 0; i < frames; ++i) {
+        const double angle = 2.0 * 3.14159265358979323846 * static_cast<double>(i) / 32.0;
+        const int16_t s = static_cast<int16_t>(std::llround(std::sin(angle) * 64.0));
+        s16_src[i * 2 + 0] = static_cast<uint8_t>(static_cast<uint16_t>(s) & 0xFFU);
+        s16_src[i * 2 + 1] = static_cast<uint8_t>((static_cast<uint16_t>(s) >> 8U) & 0xFFU);
+    }
+
+    // Path A: S16-domain scaling then upconvert to S32
+    std::vector<uint8_t> s16_scaled = s16_src;
+    OutputGainRamp ramp16;
+    ramp16.configure(48000, 10);
+    ramp16.reset(gain_15);
+    ramp16.process_in_place(s16_scaled.data(), frames, 1, 2, gain_15);
+
+    // Path B: Upconvert to S32_LE first, then scale in 32-bit domain
+    std::vector<uint8_t> s32_scaled(frames * 4);
+    ASSERT_TRUE(upconvert_le_pcm_to_s32(s16_src.data(), 2, s32_scaled.data(), frames));
+    OutputGainRamp ramp32;
+    ramp32.configure(48000, 10);
+    ramp32.reset(gain_15);
+    ramp32.process_in_place(s32_scaled.data(), frames, 1, 4, gain_15);
+
+    double err16_sq = 0.0;
+    double err32_sq = 0.0;
+    for (size_t i = 0; i < frames; ++i) {
+        const double ideal_q31 =
+            static_cast<double>(static_cast<int32_t>(read_s16_le(&s16_src[i * 2])) << 16) *
+            static_cast<double>(gain_15);
+        const double got16_q31 =
+            static_cast<double>(static_cast<int32_t>(read_s16_le(&s16_scaled[i * 2])) << 16);
+        const double got32_q31 = static_cast<double>(read_s32_le(&s32_scaled[i * 4]));
+        err16_sq += (got16_q31 - ideal_q31) * (got16_q31 - ideal_q31);
+        err32_sq += (got32_q31 - ideal_q31) * (got32_q31 - ideal_q31);
+    }
+    // S32-domain scaling quantization error must be orders of magnitude smaller than S16-domain.
+    EXPECT_LT(err32_sq * 1e6, err16_sq);
+}

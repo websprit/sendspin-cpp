@@ -179,14 +179,15 @@ class EmbedAlsaSink {
 public:
     EmbedAlsaSink(PlayerRole& player, std::string device, std::string format_mode,
                   uint32_t period_frames, uint32_t period_count, int rt_priority,
-                  double idle_close_sec)
+                  double idle_close_sec, bool enable_software_volume)
         : player_(player),
           device_(std::move(device)),
           format_mode_(std::move(format_mode)),
           period_frames_(period_frames == 0 ? 768U : period_frames),
           period_count_(period_count < 2 ? 4U : period_count),
           rt_priority_(rt_priority),
-          idle_close_sec_(idle_close_sec) {}
+          idle_close_sec_(idle_close_sec),
+          software_volume_enabled_(enable_software_volume) {}
 
     ~EmbedAlsaSink() {
         this->stop();
@@ -202,6 +203,7 @@ public:
         if (this->pcm_ != nullptr && this->adapter_ && rate == this->opened_rate_ &&
             ch == this->opened_channels_ && input_bps == this->opened_input_bps_) {
             this->idle_close_pending_.store(false, std::memory_order_release);
+            this->period_accum_frames_ = 0;
             const snd_pcm_state_t st = snd_pcm_state(this->pcm_);
             if (st != SND_PCM_STATE_PREPARED && st != SND_PCM_STATE_RUNNING) {
                 if (snd_pcm_prepare(this->pcm_) < 0) {
@@ -226,13 +228,22 @@ public:
         } else if (this->format_mode_ == "s24_3le") {
             candidates.emplace_back(SND_PCM_FORMAT_S24_3LE, 3U);
         } else {
+            // Prefer S32_LE when sink-side software volume is active so attenuation runs in the
+            // 32-bit domain and preserves full 24+ bit dynamic range at low listening volumes.
+            if (this->software_volume_enabled_) {
+                candidates.emplace_back(SND_PCM_FORMAT_S32_LE, 4U);
+            }
             if (input_bps == 2U) {
                 candidates.emplace_back(SND_PCM_FORMAT_S16_LE, 2U);
-                candidates.emplace_back(SND_PCM_FORMAT_S32_LE, 4U);
+                if (!this->software_volume_enabled_) {
+                    candidates.emplace_back(SND_PCM_FORMAT_S32_LE, 4U);
+                }
             } else if (input_bps == 3U) {
                 candidates.emplace_back(SND_PCM_FORMAT_S24_3LE, 3U);
-                candidates.emplace_back(SND_PCM_FORMAT_S32_LE, 4U);
-            } else {
+                if (!this->software_volume_enabled_) {
+                    candidates.emplace_back(SND_PCM_FORMAT_S32_LE, 4U);
+                }
+            } else if (!this->software_volume_enabled_) {
                 candidates.emplace_back(SND_PCM_FORMAT_S32_LE, 4U);
             }
         }
@@ -321,6 +332,9 @@ public:
 
         this->channels_ = ch;
         this->hw_channels_ = chosen_hw_channels;
+        this->hw_bytes_per_sample_ = chosen_hw_bps;
+        this->hw_bytes_per_frame_ = static_cast<size_t>(chosen_hw_channels) * chosen_hw_bps;
+        this->actual_period_frames_ = static_cast<snd_pcm_uframes_t>(period > 0 ? period : 768U);
         this->input_bytes_per_sample_ = input_bps;
         this->input_bytes_per_frame_ = static_cast<size_t>(ch) * input_bps;
         this->downmix_to_mono_ = (ch == 2U && chosen_hw_channels == 1U);
@@ -330,6 +344,19 @@ public:
         }
         if (this->upconvert_to_s32_) {
             this->upconvert_buf_.reserve(static_cast<size_t>(buffer) * chosen_hw_channels * 4U);
+        } else if (this->software_volume_enabled_) {
+            this->gain_buf_.reserve(static_cast<size_t>(buffer) * chosen_hw_channels * chosen_hw_bps);
+        }
+        this->period_accum_buf_.assign(
+            static_cast<size_t>(this->actual_period_frames_) * this->hw_bytes_per_frame_, 0U);
+        this->period_accum_frames_ = 0;
+        this->gain_ramp_.configure(actual_rate);
+        if (!this->gain_ramp_initialized_) {
+            const float init_gain = compute_output_target_gain(
+                this->software_volume_enabled_, this->player_.get_volume(),
+                this->player_.get_muted(), false, 0.0f);
+            this->gain_ramp_.reset(init_gain);
+            this->gain_ramp_initialized_ = true;
         }
 
         this->adapter_ = std::make_unique<AlsaPlayoutAdapter>(AlsaPlayoutAdapter::Config{
@@ -400,17 +427,103 @@ public:
             tx_ptr = this->upconvert_buf_.data();
         }
 
-        const snd_pcm_sframes_t written = this->adapter_->write_interleaved(tx_ptr, frames);
-        if (written <= 0) {
+        if (this->software_volume_enabled_) {
+            const float target_gain = compute_output_target_gain(
+                true, this->player_.get_volume(), this->player_.get_muted(), false, 0.0f);
+            if (target_gain < 0.999999f || this->gain_ramp_.current_gain() < 0.999999f) {
+                uint8_t* gain_target = nullptr;
+                if (this->upconvert_to_s32_) {
+                    gain_target = this->upconvert_buf_.data();
+                } else {
+                    const size_t total_bytes = static_cast<size_t>(frames) *
+                                               static_cast<size_t>(this->hw_channels_) *
+                                               this->hw_bytes_per_sample_;
+                    this->gain_buf_.resize(total_bytes);
+                    std::memcpy(this->gain_buf_.data(), tx_ptr, total_bytes);
+                    gain_target = this->gain_buf_.data();
+                    tx_ptr = gain_target;
+                }
+                this->gain_ramp_.process_in_place(gain_target, static_cast<size_t>(frames),
+                                                  this->hw_channels_, this->hw_bytes_per_sample_,
+                                                  target_gain);
+            }
+        }
+
+        // Submit to ALSA strictly in exact `actual_period_frames_` chunks (e.g. 768 frames).
+        // Proprietary ALSA extplug DSP modules such as Rockchip RKStudio (WBT711_music.bin)
+        // hardcode their internal processing buffer to `period_size` (768 frames); passing a
+        // 20 ms Sendspin chunk (960 frames) overflows the plugin heap and corrupts output into
+        // full-scale noise. Period-aligned framing keeps both dmix and RKStudio bit-clean.
+        const snd_pcm_uframes_t period = this->actual_period_frames_;
+        const size_t hw_bpf = this->hw_bytes_per_frame_;
+        if (period == 0 || hw_bpf == 0) {
             return 0;
         }
-        this->total_written_frames_.fetch_add(static_cast<uint64_t>(written),
-                                              std::memory_order_relaxed);
-        return static_cast<size_t>(written) * this->input_bytes_per_frame_;
+
+        snd_pcm_uframes_t src_offset = 0;
+        snd_pcm_uframes_t remaining = frames;
+        while (remaining > 0) {
+            if (this->period_accum_frames_ > 0) {
+                const snd_pcm_uframes_t space = period - this->period_accum_frames_;
+                const snd_pcm_uframes_t take = std::min(space, remaining);
+                std::memcpy(this->period_accum_buf_.data() +
+                                static_cast<size_t>(this->period_accum_frames_) * hw_bpf,
+                            tx_ptr + static_cast<size_t>(src_offset) * hw_bpf,
+                            static_cast<size_t>(take) * hw_bpf);
+                this->period_accum_frames_ += take;
+                src_offset += take;
+                remaining -= take;
+                if (this->period_accum_frames_ == period) {
+                    const snd_pcm_sframes_t written =
+                        this->adapter_->write_interleaved(this->period_accum_buf_.data(), period);
+                    if (written <= 0) {
+                        // Roll back the newly copied tail if ALSA timed out before accepting.
+                        this->period_accum_frames_ -= take;
+                        src_offset -= take;
+                        break;
+                    }
+                    this->total_written_frames_.fetch_add(static_cast<uint64_t>(written),
+                                                          std::memory_order_relaxed);
+                    if (static_cast<snd_pcm_uframes_t>(written) < period) {
+                        const snd_pcm_uframes_t leftover =
+                            period - static_cast<snd_pcm_uframes_t>(written);
+                        std::memmove(this->period_accum_buf_.data(),
+                                     this->period_accum_buf_.data() +
+                                         static_cast<size_t>(written) * hw_bpf,
+                                     static_cast<size_t>(leftover) * hw_bpf);
+                        this->period_accum_frames_ = leftover;
+                        break;
+                    }
+                    this->period_accum_frames_ = 0;
+                }
+            } else if (remaining >= period) {
+                const snd_pcm_sframes_t written = this->adapter_->write_interleaved(
+                    tx_ptr + static_cast<size_t>(src_offset) * hw_bpf, period);
+                if (written <= 0) {
+                    break;
+                }
+                this->total_written_frames_.fetch_add(static_cast<uint64_t>(written),
+                                                      std::memory_order_relaxed);
+                src_offset += static_cast<snd_pcm_uframes_t>(written);
+                remaining -= static_cast<snd_pcm_uframes_t>(written);
+                if (static_cast<snd_pcm_uframes_t>(written) < period) {
+                    break;
+                }
+            } else {
+                std::memcpy(this->period_accum_buf_.data(),
+                            tx_ptr + static_cast<size_t>(src_offset) * hw_bpf,
+                            static_cast<size_t>(remaining) * hw_bpf);
+                this->period_accum_frames_ = remaining;
+                src_offset += remaining;
+                remaining = 0;
+            }
+        }
+        return static_cast<size_t>(src_offset) * this->input_bytes_per_frame_;
     }
 
     void end_stream() {
         std::lock_guard<std::mutex> lock(this->mu_);
+        this->period_accum_frames_ = 0;
         if (this->pcm_ == nullptr) {
             return;
         }
@@ -458,6 +571,16 @@ public:
         return this->total_underruns_.load(std::memory_order_relaxed);
     }
 
+    std::string active_format_summary() const {
+        char buf[128];
+        snprintf(buf, sizeof(buf), "in=%uHz/%uch/%zubit -> hw=%uHz/%uch/%zubit sw_vol_sink=%d",
+                 this->opened_rate_, static_cast<unsigned>(this->opened_channels_),
+                 this->opened_input_bps_ * 8U, this->opened_rate_,
+                 static_cast<unsigned>(this->hw_channels_), this->hw_bytes_per_sample_ * 8U,
+                 this->software_volume_enabled_ ? 1 : 0);
+        return std::string(buf);
+    }
+
 private:
     void close_locked() {
         this->adapter_.reset();
@@ -469,7 +592,12 @@ private:
         this->opened_channels_ = 0;
         this->opened_input_bps_ = 0;
         this->hw_channels_ = 2;
+        this->hw_bytes_per_sample_ = 4;
+        this->hw_bytes_per_frame_ = 8;
+        this->actual_period_frames_ = 768;
+        this->period_accum_frames_ = 0;
         this->downmix_to_mono_ = false;
+        this->gain_ramp_initialized_ = false;
         this->idle_close_pending_.store(false, std::memory_order_release);
     }
 
@@ -480,6 +608,7 @@ private:
     uint32_t period_count_;
     int rt_priority_;
     double idle_close_sec_;
+    bool software_volume_enabled_{true};
     std::mutex mu_;
     snd_pcm_t* pcm_{nullptr};
     std::unique_ptr<AlsaPlayoutAdapter> adapter_{};
@@ -490,12 +619,20 @@ private:
     std::chrono::steady_clock::time_point idle_since_{};
     uint8_t channels_{2};
     uint8_t hw_channels_{2};
+    size_t hw_bytes_per_sample_{4};
+    size_t hw_bytes_per_frame_{8};
+    snd_pcm_uframes_t actual_period_frames_{768};
     size_t input_bytes_per_sample_{2};
     size_t input_bytes_per_frame_{4};
     bool downmix_to_mono_{false};
     bool upconvert_to_s32_{false};
     std::vector<uint8_t> downmix_buf_{};
     std::vector<uint8_t> upconvert_buf_{};
+    std::vector<uint8_t> gain_buf_{};
+    std::vector<uint8_t> period_accum_buf_{};
+    snd_pcm_uframes_t period_accum_frames_{0};
+    OutputGainRamp gain_ramp_{};
+    bool gain_ramp_initialized_{false};
     std::atomic<bool> rt_applied_{false};
     std::atomic<uint64_t> total_written_frames_{0};
     std::atomic<uint64_t> total_observed_frames_{0};
@@ -623,7 +760,12 @@ struct sendspin_ctx {
     bool configure_audio_sink(uint32_t rate, uint8_t ch, uint8_t bits) {
 #ifdef SENDSPIN_HAS_ALSA
         if (this->use_alsa_sink() && this->alsa_sink) {
-            return this->alsa_sink->configure(rate, ch, bits);
+            const bool ok = this->alsa_sink->configure(rate, ch, bits);
+            if (ok) {
+                this->log_msg(2, "alsa", "opened '%s' (%s)", this->cfg.alsa_device.c_str(),
+                              this->alsa_sink->active_format_summary().c_str());
+            }
+            return ok;
         }
 #endif
         if (this->virtual_sink) {
@@ -785,14 +927,14 @@ void sendspin_ctx::worker_loop() {
     PlayerRoleConfig player_cfg;
     if (this->cfg.preferred_codec == "pcm") {
         player_cfg.audio_formats = {
+            {SendspinCodecFormat::PCM, 2, 48000, 24},
             {SendspinCodecFormat::PCM, 2, 48000, 16},
-            {SendspinCodecFormat::PCM, 2, 44100, 16},
             {SendspinCodecFormat::OPUS, 2, 48000, 16},
         };
     } else if (this->cfg.preferred_codec == "flac") {
         player_cfg.audio_formats = {
+            {SendspinCodecFormat::FLAC, 2, 48000, 24},
             {SendspinCodecFormat::FLAC, 2, 48000, 16},
-            {SendspinCodecFormat::FLAC, 2, 44100, 16},
             {SendspinCodecFormat::OPUS, 2, 48000, 16},
         };
     } else {
@@ -810,8 +952,9 @@ void sendspin_ctx::worker_loop() {
                                                ? static_cast<size_t>(384U * 1024U)
                                                : PlayerRoleConfig::DEFAULT_AUDIO_BUFFER_CAPACITY;
     }
+    const bool sink_handles_sw_vol = this->use_alsa_sink() && this->cfg.enable_software_volume;
     player_cfg.initial_channel_role = to_cpp_role(this->cfg.initial_channel_role);
-    player_cfg.enable_software_volume = this->cfg.enable_software_volume;
+    player_cfg.enable_software_volume = this->cfg.enable_software_volume && !sink_handles_sw_vol;
     player_cfg.declick_on_discontinuity = this->cfg.declick_on_discontinuity;
     player_cfg.advertise_channel_role_command = true;
     player_cfg.adaptive_clock = AdaptiveAudioClockConfig::stereo_pair_profile();
@@ -829,7 +972,7 @@ void sendspin_ctx::worker_loop() {
             this->alsa_sink = std::make_unique<EmbedAlsaSink>(
                 *this->player, this->cfg.alsa_device, this->cfg.alsa_format,
                 this->cfg.period_frames, this->cfg.period_count, this->cfg.rt_priority,
-                static_cast<double>(this->cfg.alsa_idle_close_sec));
+                static_cast<double>(this->cfg.alsa_idle_close_sec), sink_handles_sw_vol);
         }
 #endif
         this->player_listener = std::make_unique<EmbedPlayerListener>(*this);
